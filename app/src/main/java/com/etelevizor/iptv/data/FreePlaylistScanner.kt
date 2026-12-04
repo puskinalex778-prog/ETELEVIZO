@@ -1,11 +1,15 @@
 package com.etelevizor.iptv.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.net.URI
+import java.util.Locale
 
 data class DiscoveredPlaylist(
     val title: String,
@@ -20,6 +24,10 @@ data class DiscoveredPlaylist(
  * GitHub repos like slava-67/TV, or any custom URL entered by the user.
  */
 class FreePlaylistScanner(private val httpClient: OkHttpClient) {
+
+    companion object {
+        const val NEXONIC_INDEX = "https://nexonic-technologies.github.io/nexonic-iptv/playlists/"
+    }
 
     private val m3uUrlRegex = Regex(
         """https?://[^\s"'<>\\()\[\]]+\.(?:m3u8?|m3u\.gz)(?:\?[^\s"'<>\\()\[\]]*)?""",
@@ -148,61 +156,46 @@ class FreePlaylistScanner(private val httpClient: OkHttpClient) {
     suspend fun scanRomaxaWorld(): Result<List<DiscoveredPlaylist>> =
         scanGitHubRepo(owner = "Romaxa55", repo = "world_ip_tv", branch = "master", subPath = "output")
 
-    suspend fun scanAllDefaultSources(): List<DiscoveredPlaylist> = withContext(Dispatchers.IO) {
-        val merged = LinkedHashMap<String, DiscoveredPlaylist>()
-
-        // 1. Scan slava-67/TV (IPTV branch)
-        scanGitHubRepo("slava-67", "TV", "IPTV").getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
+    suspend fun scanNexonic(): Result<List<DiscoveredPlaylist>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val links = LinkedHashMap<String, DiscoveredPlaylist>()
+            extractM3uLinks(fetchText(NEXONIC_INDEX), hostOf(NEXONIC_INDEX), links)
+            val russian = Locale.forLanguageTag("ru")
+            links.keys.filter { it.startsWith(NEXONIC_INDEX) }.map { url ->
+                val path = url.removePrefix(NEXONIC_INDEX)
+                val code = path.substringAfterLast('/').removeSuffix(".m3u")
+                val label = when {
+                    path.startsWith("countries/") -> Locale("", code).getDisplayCountry(russian)
+                    path.startsWith("languages/") -> Locale.forLanguageTag(code).getDisplayLanguage(russian)
+                    else -> path
+                }
+                DiscoveredPlaylist("Nexonic · $label", url, hostOf(NEXONIC_INDEX))
+            }
         }
+    }
 
-        // 2. Scan Dimonovich/TV (Dimonovich/FREE branch: TV, FILMS.m3u, ZARUB, RADIO, Starnet)
-        scanDimonovich().getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
+    suspend fun scanAllDefaultSources(): List<DiscoveredPlaylist> = coroutineScope {
+        val regionalFiles = setOf("ru", "by", "kz", "ua", "am", "az", "ge", "md", "uz",
+            "de", "us", "gb", "fr", "it", "es", "tr", "pl")
+        val scans = listOf<suspend () -> Result<List<DiscoveredPlaylist>>>(
+            { scanGitHubRepo("slava-67", "TV", "IPTV") },
+            { scanDimonovich() },
+            { scanNgrch() },
+            { scanSourceUrl("https://m3u.su/") },
+            { scanSourceUrl("https://iptv.org.ua/") },
+            { scanFreeTv() },
+            { scanNexonic() },
+            {
+                scanRomaxaWorld().map { results ->
+                    results.filter { it.url.substringAfterLast('/').lowercase().removeSuffix(".m3u") in regionalFiles }
+                }
+            }
+        )
+        val results = scans.map { scan -> async { scan() } }.awaitAll()
+        if (results.all { it.isFailure }) {
+            throw IllegalStateException("Источники недоступны. Можно выбрать плейлист из каталога.")
         }
-
-        // 3. Scan ngrch/iptv (ru.m3u, cartoons.m3u, music.m3u)
-        scanNgrch().getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
-        }
-
-        // 4. Scan m3u.su
-        scanSourceUrl("https://m3u.su/").getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
-        }
-
-        // 5. Scan iptv.org.ua
-        scanSourceUrl("https://iptv.org.ua/").getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
-        }
-
-        // 6. Scan Free-TV/IPTV (98 country playlists)
-        scanFreeTv().getOrNull()?.forEach {
-            merged.putIfAbsent(it.url, it)
-        }
-
-        // 7. Scan Romaxa55/world_ip_tv (daily-verified playlists)
-        scanRomaxaWorld().getOrNull()?.filter {
-            val f = it.url.substringAfterLast('/').lowercase()
-            f in setOf("ru.m3u", "by.m3u", "kz.m3u", "ua.m3u", "am.m3u", "az.m3u", "ge.m3u", "md.m3u", "uz.m3u", "de.m3u", "us.m3u", "gb.m3u", "fr.m3u", "it.m3u", "es.m3u", "tr.m3u", "pl.m3u")
-        }?.forEach {
-            merged.putIfAbsent(it.url, it)
-        }
-
-        // 8. Add curated self-updating Russian & World playlists
-        FreePlaylistsCatalog.playlists.forEach { preset ->
-            merged.putIfAbsent(
-                preset.url,
-                DiscoveredPlaylist(
-                    title = preset.title,
-                    url = preset.url,
-                    sourceHost = hostOf(preset.url),
-                    epgUrl = preset.recommendedEpgUrl
-                )
-            )
-        }
-
-        merged.values.toList()
+        results.flatMap { it.getOrNull().orEmpty() }.distinctBy { it.url }
     }
 
     private fun scanGitHubRepoUrl(url: String): List<DiscoveredPlaylist> {

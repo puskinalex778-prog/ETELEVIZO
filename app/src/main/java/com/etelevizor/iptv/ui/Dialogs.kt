@@ -19,9 +19,11 @@ import com.etelevizor.iptv.data.AppPreferences
 import com.etelevizor.iptv.data.DiscoveredPlaylist
 import com.etelevizor.iptv.data.FreeEpgPreset
 import com.etelevizor.iptv.data.FreePlaylistPreset
+import com.etelevizor.iptv.data.FreePlaylistScanner
 import com.etelevizor.iptv.data.FreePlaylistsCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.etelevizor.iptv.model.DeviceMode
 import com.etelevizor.iptv.model.PlaylistSource
@@ -131,14 +133,13 @@ object Dialogs {
             )
         }
         val etParseUrl = EditText(context).apply {
-            hint = "https://m3u.su/ или любой сайт / GitHub"
-            setText("https://m3u.su/")
+            hint = "Адрес сайта, репозитория или M3U"
             setSingleLine(true)
             textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnScanUrl = AppCompatButton(context).apply {
-            text = "Парсить"
+            text = "Найти"
             isAllCaps = false
             textSize = 13f
             setBackgroundResource(R.drawable.bg_focus_button)
@@ -184,11 +185,11 @@ object Dialogs {
         }
         val btnScanFreeTv = makeQuickBtn("🌍 Free-TV", R.color.accent_emerald, true)
         val btnScanRomaxa = makeQuickBtn("✅ Romaxa55", R.color.accent_emerald, true)
-        val btnScanIptvUa = makeQuickBtn("🔍 iptv.org.ua", R.color.accent_emerald, true)
+        val btnScanNexonic = makeQuickBtn("Nexonic", R.color.accent_emerald, true)
         val btnScanAll = makeQuickBtn("🌐 Все сразу", R.color.accent_amber, false)
         quickScanRow2.addView(btnScanFreeTv)
         quickScanRow2.addView(btnScanRomaxa)
-        quickScanRow2.addView(btnScanIptvUa)
+        quickScanRow2.addView(btnScanNexonic)
         quickScanRow2.addView(btnScanAll)
         root.addView(quickScanRow2)
 
@@ -203,7 +204,7 @@ object Dialogs {
 
         // 2. Filter input for catalog + parsed results
         val etQuery = EditText(context).apply {
-            hint = "Фильтр: Россия, русский, кино, спорт, m3u.su, США..."
+            hint = "Например: Nexonic русский"
             setSingleLine(true)
             textSize = 13f
         }
@@ -223,12 +224,17 @@ object Dialogs {
         root.addView(scroll)
 
         val dialog = MaterialAlertDialogBuilder(context)
-            .setTitle("🔍 Парсер и поиск бесплатных M3U")
+            .setTitle("Бесплатные плейлисты")
             .setView(root)
             .setNegativeButton("Закрыть", null)
             .create()
 
         var discoveredItems: List<DiscoveredPlaylist> = emptyList()
+        var discoveredLimit = 40
+        val connectedUrls = ETelevizorApp.instance.prefs.getPlaylists()
+            .filter { it.type == PlaylistType.M3U_URL && it.lastUpdated > 0 }
+            .map { it.url }
+            .toSet()
 
         fun addCard(title: String, subtitle: String, url: String, epgUrl: String) {
             val card = LinearLayout(context).apply {
@@ -244,6 +250,10 @@ object Dialogs {
                 lp.bottomMargin = (8 * dp).toInt()
                 layoutParams = lp
                 setOnClickListener {
+                    if (url in connectedUrls) {
+                        Toast.makeText(context, "Плейлист уже добавлен", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
                     dialog.dismiss()
                     onSelectPreset(
                         FreePlaylistPreset(
@@ -262,7 +272,7 @@ object Dialogs {
                 setTextColor(context.getColor(R.color.text_primary))
             })
             card.addView(TextView(context).apply {
-                text = subtitle
+                text = if (url in connectedUrls) "Уже добавлен · $subtitle" else subtitle
                 textSize = 11f
                 setTextColor(context.getColor(R.color.accent_cyan))
                 maxLines = 2
@@ -272,11 +282,14 @@ object Dialogs {
 
         fun renderList(query: String) {
             listContainer.removeAllViews()
-            val q = query.trim().lowercase()
+            val terms = FreePlaylistsCatalog.searchTerms(query)
+            val matches = FreePlaylistsCatalog.search(query)
+            val catalogUrls = matches.map { it.url }.toHashSet()
 
             if (discoveredItems.isNotEmpty()) {
-                val filteredDisc = if (q.isEmpty()) discoveredItems else discoveredItems.filter {
-                    it.title.lowercase().contains(q) || it.url.lowercase().contains(q)
+                val filteredDisc = discoveredItems.filter {
+                    it.url !in catalogUrls &&
+                        FreePlaylistsCatalog.matchesTerms(terms, it.title, it.url, it.sourceHost)
                 }
                 if (filteredDisc.isNotEmpty()) {
                     listContainer.addView(TextView(context).apply {
@@ -285,16 +298,25 @@ object Dialogs {
                         setTextColor(context.getColor(R.color.accent_emerald))
                         setPadding(0, 4, 0, 6)
                     })
-                    for (d in filteredDisc) {
-                        addCard("🌐 ${d.title}", d.url, d.url, d.epgUrl.ifBlank { FreePlaylistsCatalog.DEFAULT_AUTO_EPG_URL })
+                    for (d in filteredDisc.take(discoveredLimit)) {
+                        addCard("🌐 ${d.title}", d.url, d.url, d.epgUrl)
+                    }
+                    if (filteredDisc.size > discoveredLimit) {
+                        listContainer.addView(AppCompatButton(context).apply {
+                            text = "Показать ещё"
+                            isAllCaps = false
+                            setOnClickListener {
+                                discoveredLimit += 40
+                                renderList(query)
+                            }
+                        })
                     }
                 }
             }
 
-            val matches = FreePlaylistsCatalog.search(query)
             if (matches.isNotEmpty()) {
                 listContainer.addView(TextView(context).apply {
-                    text = "ПРОВЕРЕННЫЕ САМООБНОВЛЯЕМЫЕ КАТАЛОГИ (${matches.size}):"
+                    text = "КАТАЛОГ ПЛЕЙЛИСТОВ (${matches.size})"
                     textSize = 11f
                     setTextColor(context.getColor(R.color.text_muted))
                     setPadding(0, 8, 0, 6)
@@ -306,21 +328,28 @@ object Dialogs {
 
             if (listContainer.childCount == 0) {
                 listContainer.addView(TextView(context).apply {
-                    text = "Ничего не найдено. Введите URL сайта сверху и нажмите «Парсить» или измените фильтр."
+                    text = "Ничего не найдено. Измените фильтр или укажите адрес источника."
                     setPadding(8, 16, 8, 16)
                 })
             }
         }
 
         val scope = CoroutineScope(Dispatchers.Main)
+        dialog.setOnDismissListener { scope.cancel() }
+        var scanning = false
         fun runScan(action: suspend () -> List<DiscoveredPlaylist>, label: String) {
+            if (scanning) return
+            scanning = true
             scanProgress.visibility = android.view.View.VISIBLE
             Toast.makeText(context, "Сканирую $label...", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val res = runCatching { action() }
+                if (!dialog.isShowing) return@launch
+                scanning = false
                 scanProgress.visibility = android.view.View.GONE
                 res.onSuccess { list ->
                     discoveredItems = list
+                    discoveredLimit = 40
                     Toast.makeText(context, "Найдено плейлистов: ${list.size}", Toast.LENGTH_SHORT).show()
                     renderList(etQuery.text.toString())
                 }.onFailure { err ->
@@ -359,18 +388,19 @@ object Dialogs {
             etParseUrl.setText("https://github.com/Romaxa55/world_ip_tv")
             runScan({ scanner.scanRomaxaWorld().getOrThrow() }, "Romaxa55 (проверенные)")
         }
-        btnScanIptvUa.setOnClickListener {
-            etParseUrl.setText("https://iptv.org.ua/")
-            runScan({ scanner.scanSourceUrl("https://iptv.org.ua/").getOrThrow() }, "iptv.org.ua")
+        btnScanNexonic.setOnClickListener {
+            etParseUrl.setText(FreePlaylistScanner.NEXONIC_INDEX)
+            runScan({ scanner.scanNexonic().getOrThrow() }, "Nexonic")
         }
         btnScanAll.setOnClickListener {
-            runScan({ scanner.scanAllDefaultSources() }, "все 8 источников")
+            runScan({ scanner.scanAllDefaultSources() }, "онлайн-источники")
         }
 
         renderList("")
         etQuery.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                discoveredLimit = 40
                 renderList(s?.toString().orEmpty())
             }
             override fun afterTextChanged(s: Editable?) = Unit

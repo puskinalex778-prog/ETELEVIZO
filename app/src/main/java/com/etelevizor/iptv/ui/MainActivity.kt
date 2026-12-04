@@ -164,7 +164,7 @@ class MainActivity : BaseActivity() {
         clockHandler.removeCallbacks(clockTick)
     }
 
-    // ==================== TELEVIZO-STYLE TILES INTERFACE (PHOTOS 7 & 8) ====================
+    // ==================== FOLDER TILES INTERFACE ====================
     private fun setupTilesUi() {
         val b = ActivityMainTilesBinding.inflate(layoutInflater)
         tilesBinding = b

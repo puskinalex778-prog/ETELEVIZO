@@ -1310,7 +1310,7 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
             return super.onKeyDown(keyCode, event)
         }
 
-        // INTERACTIVE BOTTOM OSD (opened via OK button — Televizo-style navigation!):
+        // INTERACTIVE BOTTOM OSD (opened via the OK button):
         // - Progress bar focused: LEFT/RIGHT seeks ±step (from Settings, default 10s), DOWN -> buttons row
         // - Buttons row focused: LEFT/RIGHT moves across buttons (Pause, Menu, Info, Fav, Subtitles, Audio...), UP -> Progress bar!
         if (isOsdVisible && isOsdInteractive) {

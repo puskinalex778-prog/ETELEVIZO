@@ -110,7 +110,6 @@ class IptvRepository(
             userAgent = userAgent.trim(),
             referer = referer.trim()
         )
-        saveOrUpdatePlaylistMeta(source)
         refreshPlaylist(source)
     }
 
@@ -341,6 +340,9 @@ class IptvRepository(
                 }
             }
 
+            if (playlist.type == PlaylistType.M3U_URL && channels.isEmpty()) {
+                throw IllegalStateException("В ответе нет каналов M3U")
+            }
             writeChannelsToDisk(updated.id, channels)
             memoryChannels[updated.id] = channels
             saveOrUpdatePlaylistMeta(updated)

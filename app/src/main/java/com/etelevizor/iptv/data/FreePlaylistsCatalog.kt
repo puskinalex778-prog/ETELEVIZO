@@ -27,6 +27,24 @@ object FreePlaylistsCatalog {
     const val DEFAULT_AUTO_EPG_URL = "http://gabbarit.drm-play.com/epg_lite.xml.gz"
 
     val playlists: List<FreePlaylistPreset> = listOf(
+        FreePlaylistPreset(
+            title = "Nexonic · Русскоязычные каналы",
+            subtitle = "Открытые телеканалы на русском языке",
+            region = "Русский Россия СНГ",
+            url = "https://nexonic-technologies.github.io/nexonic-iptv/playlists/languages/ru.m3u"
+        ),
+        FreePlaylistPreset(
+            title = "Nexonic · Международные каналы",
+            subtitle = "Каналы, прошедшие проверку доступности на стороне Nexonic",
+            region = "Мир Международные Зарубежные",
+            url = "https://nexonic-technologies.github.io/nexonic-iptv/playlists/verified.m3u"
+        ),
+        FreePlaylistPreset(
+            title = "KodiNerds · Немецкое телевидение",
+            subtitle = "Открытые немецкие каналы, включая ARD, ZDF и ARTE",
+            region = "Германия Немецкий Европа",
+            url = "https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/clean/clean_tv_main.m3u"
+        ),
         // === Самообновляемые российские и СНГ сборники (проверено 200 OK) ===
         FreePlaylistPreset(
             title = "⭐ Автообновляемый Full IPTV (slava-67 • РФ + Кино + СНГ)",
@@ -457,13 +475,19 @@ object FreePlaylistsCatalog {
         )
     )
 
+    private val whitespace = Regex("\\s+")
+
+    fun searchTerms(query: String): List<String> =
+        query.trim().lowercase().replace('ё', 'е').split(whitespace).filter { it.isNotEmpty() }
+
+    fun matchesTerms(terms: List<String>, vararg fields: String): Boolean {
+        if (terms.isEmpty()) return true
+        val text = fields.joinToString(" ").lowercase().replace('ё', 'е')
+        return terms.all { it in text }
+    }
+
     fun search(query: String): List<FreePlaylistPreset> {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return playlists
-        return playlists.filter {
-            it.title.lowercase().contains(q) ||
-                it.subtitle.lowercase().contains(q) ||
-                it.region.lowercase().contains(q)
-        }
+        val terms = searchTerms(query)
+        return playlists.filter { matchesTerms(terms, it.title, it.subtitle, it.region, it.url) }
     }
 }

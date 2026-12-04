@@ -897,12 +897,12 @@ class SettingsActivity : BaseActivity() {
             SettingRow(
                 id = "remote_preset",
                 title = "Готовая схема пульта ДУ",
-                subtitle = "Быстро переключить раскладку: Классическая или Как в Televizo",
-                valueText = if (prefs.remoteUpDownAction == "televizo") "Как в Televizo" else "Классическая"
+                subtitle = "Выберите, какими стрелками переключать каналы",
+                valueText = if (prefs.remoteUpDownAction == "televizo") "Горизонтальная" else "Классическая"
             ) {
                 val labels = listOf(
                     "Классическая Е-Телевизёр (Вверх/Вниз=каналы, Влево=список, Вправо=EPG/Архив)",
-                    "Как в Televizo (Влево/Вправо=каналы, Вниз=список, Вверх=инфо, удерж. OK=меню/архив)"
+                    "Горизонтальная (←/→ каналы, ↓ список, ↑ информация, удержание OK открывает меню и архив)"
                 )
                 val checked = if (prefs.remoteUpDownAction == "televizo") 1 else 0
                 showSingleChoice("Схема пульта ДУ", labels, checked) { which ->
@@ -942,7 +942,7 @@ class SettingsActivity : BaseActivity() {
                 }
             ) {
                 val keys = listOf("channel", "list", "volume", "televizo")
-                val labels = listOf("Переключать каналы", "Открывать список каналов", "Регулировать громкость", "Вверх=Инфо / Вниз=Список (Televizo)")
+                val labels = listOf("Переключать каналы", "Открывать список каналов", "Регулировать громкость", "Вверх — информация, вниз — список")
                 showSingleChoice("Кнопки Вверх / Вниз", labels, keys.indexOf(prefs.remoteUpDownAction).coerceAtLeast(0)) {
                     prefs.remoteUpDownAction = keys[it]
                     renderCategory(activeCategory)

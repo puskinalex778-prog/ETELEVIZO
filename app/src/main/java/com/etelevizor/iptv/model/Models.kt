@@ -51,7 +51,7 @@ enum class ViewStyle(val key: String, val label: String) {
 }
 
 enum class HomeLayoutStyle(val key: String, val label: String) {
-    TILES("tiles", "Плитки папок (как в Televizo)"),
+    TILES("tiles", "Плитки папок"),
     COLUMNS("columns", "Колонки с превью (Классический)");
 
     companion object {
