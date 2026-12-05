@@ -464,7 +464,9 @@
                     android:layout_height="wrap_content"
                     android:layout_marginHorizontal="8dp"
                     android:layout_weight="1"
+                    android:contentDescription="Позиция воспроизведения"
                     android:focusable="true"
+                    android:max="10000"
                     android:nextFocusDown="@id/btnActionPlayPause"
                     android:progressTint="@color/accent_cyan"
                     android:thumbTint="@color/accent_cyan" />
@@ -483,6 +485,7 @@
             <HorizontalScrollView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:id="@+id/osdActionsScroll"
                 android:layout_marginTop="10dp"
                 android:scrollbars="none">
 
@@ -506,6 +509,36 @@
                         android:text="⏸ Пауза"
                         android:textAllCaps="false"
                         android:textColor="@color/white"
+                        android:textSize="15sp" />
+
+                    <androidx.appcompat.widget.AppCompatButton
+                        android:id="@+id/btnActionRewind"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_focus_button"
+                        android:minHeight="48dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="10dp"
+                        android:text="⏪ −30с"
+                        android:textAllCaps="false"
+                        android:textColor="@color/accent_amber"
+                        android:textSize="15sp" />
+
+                    <androidx.appcompat.widget.AppCompatButton
+                        android:id="@+id/btnActionForward"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_focus_button"
+                        android:minHeight="48dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="10dp"
+                        android:text="⏩ +30с"
+                        android:textAllCaps="false"
+                        android:textColor="@color/accent_amber"
                         android:textSize="15sp" />
 
                     <androidx.appcompat.widget.AppCompatButton
@@ -657,36 +690,6 @@
                         android:text="📅 EPG / Архив"
                         android:textAllCaps="false"
                         android:textColor="@color/white"
-                        android:textSize="15sp" />
-
-                    <androidx.appcompat.widget.AppCompatButton
-                        android:id="@+id/btnActionRewind"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="8dp"
-                        android:background="@drawable/bg_focus_button"
-                        android:minHeight="48dp"
-                        android:minWidth="0dp"
-                        android:paddingHorizontal="16dp"
-                        android:paddingVertical="10dp"
-                        android:text="⏪ -10с"
-                        android:textAllCaps="false"
-                        android:textColor="@color/accent_amber"
-                        android:textSize="15sp" />
-
-                    <androidx.appcompat.widget.AppCompatButton
-                        android:id="@+id/btnActionForward"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="8dp"
-                        android:background="@drawable/bg_focus_button"
-                        android:minHeight="48dp"
-                        android:minWidth="0dp"
-                        android:paddingHorizontal="16dp"
-                        android:paddingVertical="10dp"
-                        android:text="⏩ +10с"
-                        android:textAllCaps="false"
-                        android:textColor="@color/accent_amber"
                         android:textSize="15sp" />
 
                     <androidx.appcompat.widget.AppCompatButton

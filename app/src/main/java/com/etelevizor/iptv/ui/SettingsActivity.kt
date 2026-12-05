@@ -218,7 +218,7 @@ class SettingsActivity : BaseActivity() {
             // Photo 4: All 10 rich color schemes (ALL FREE!)
             SettingRow(
                 id = "theme",
-                title = "🎨 Цветовая тема (10 схем — все бесплатно)",
+                title = "🎨 Цветовая тема (10 схем)",
                 subtitle = "Тёмно-синий + Янтарный, Бирюзовый, Синий, Индиго + Лаймовый, Сиреневый, Пурпурный, Лавандовый...",
                 valueText = prefs.appTheme.label
             ) {
@@ -925,8 +925,8 @@ class SettingsActivity : BaseActivity() {
                 valueText = "${prefs.seekStepSeconds} сек"
             ) {
                 val vals = intArrayOf(5, 10, 15, 30, 60)
-                val labels = listOf("5 секунд", "10 секунд (Рекомендуется)", "15 секунд", "30 секунд", "60 секунд (1 мин)")
-                showSingleChoice("Шаг перемотки", labels, vals.indexOf(prefs.seekStepSeconds).coerceAtLeast(1)) {
+                val labels = listOf("5 секунд", "10 секунд", "15 секунд", "30 секунд (По умолчанию)", "60 секунд (1 мин)")
+                showSingleChoice("Шаг перемотки", labels, vals.indexOf(prefs.seekStepSeconds).takeIf { it >= 0 } ?: vals.indexOf(30)) {
                     prefs.seekStepSeconds = vals[it]
                     renderCategory(activeCategory)
                 }

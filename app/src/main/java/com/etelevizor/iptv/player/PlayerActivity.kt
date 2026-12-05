@@ -138,6 +138,7 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     private var isPopupOpen = false
     private var isScreenLocked = false
     private var isSeeking = false
+    private var scrubDurationMs = 0L
     private var lastBackPressMs = 0L
     private var currentBrightness = 0.5f
 
@@ -476,10 +477,30 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
 
     private fun applyOsdButtonSize() {
         val d = resources.displayMetrics.density
-        val (minH, padH, padV, txtSp) = when (prefs.playerButtonSize) {
-            "normal" -> arrayOf(40f, 12f, 8f, 13f)
-            "xlarge" -> arrayOf(58f, 20f, 14f, 17f)
+        val compact = !DeviceModeHelper.isTvMode(this, prefs)
+        val (minH, padH, padV, txtSp) = when {
+            compact -> arrayOf(44f, 9f, 4f, 12f)
+            prefs.playerButtonSize == "normal" -> arrayOf(40f, 12f, 8f, 13f)
+            prefs.playerButtonSize == "xlarge" -> arrayOf(58f, 20f, 14f, 17f)
             else -> arrayOf(50f, 16f, 11f, 15f) // large (default — crisp on TV!)
+        }
+        if (compact) {
+            fun dp(value: Int) = (value * d).toInt()
+            binding.osdBottomCard.setPadding(dp(8), dp(4), dp(8), dp(4))
+            binding.ivPlayerLogo.layoutParams = binding.ivPlayerLogo.layoutParams.apply {
+                width = dp(32)
+                height = dp(32)
+            }
+            binding.tvPlayerChannelName.textSize = 15f
+            binding.tvPlayerChannelNumber.textSize = 14f
+            binding.tvPlayerElapsedTime.textSize = 12f
+            binding.tvPlayerProgramNow.textSize = 12f
+            binding.liveProgressRow.setPadding(dp(4), 0, dp(4), 0)
+            for (view in listOf(binding.liveProgressRow, binding.vodSeekContainer, binding.osdActionsScroll)) {
+                view.layoutParams = (view.layoutParams as android.widget.LinearLayout.LayoutParams).apply {
+                    topMargin = dp(2)
+                }
+            }
         }
         val row = binding.osdActionButtonsRow
         val theme = prefs.appTheme
@@ -505,19 +526,27 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     private fun setupSeekBar() {
         binding.seekBarPlayer.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    binding.tvSeekCurrent.text = DeviceModeHelper.formatDuration(progress.toLong())
-                }
+                if (!fromUser) return
+                val duration = if (isSeeking) scrubDurationMs else engine.getDurationMs()
+                if (duration <= 0L) return
+                val position = duration * progress / binding.seekBarPlayer.max
+                updateSeekTimes(position, duration)
+                if (!isSeeking && engine.isSeekable()) engine.seekTo(position)
             }
 
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                scrubDurationMs = engine.getDurationMs()
                 isSeeking = true
                 handler.removeCallbacks(hideOsdRunnable)
             }
 
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isSeeking = false
-                seekBar?.let { engine.seekTo(it.progress.toLong()) }
+                if (seekBar != null && scrubDurationMs > 0L && engine.isSeekable()) {
+                    val position = scrubDurationMs * seekBar.progress / seekBar.max
+                    engine.seekTo(position.coerceAtMost(engine.getDurationMs()))
+                }
+                scrubDurationMs = 0L
                 scheduleHideOsd()
             }
         })
@@ -684,6 +713,13 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
             binding.ivPlayerLogo.setImageResource(R.drawable.ic_channel_placeholder)
         }
 
+        binding.tvPlayerElapsedTime.text = ""
+        binding.tvPlayerProgramNext.visibility =
+            if (DeviceModeHelper.isTvMode(this, prefs)) View.VISIBLE else View.GONE
+        binding.seekBarPlayer.isEnabled = false
+        binding.seekBarPlayer.progress = 0
+        binding.tvSeekCurrent.text = "—"
+        binding.tvSeekDuration.text = "—"
         when {
             isArchiveMode -> {
                 binding.tvPlayerBadge.text = "↺ АРХИВ"
@@ -726,21 +762,21 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
         if (cur != null) {
             binding.tvPlayerProgramNow.text = cur.title
             binding.tvLiveStartTime.text = DeviceModeHelper.formatTime(cur.startTimeMs)
-            binding.tvLiveEndTime.text = DeviceModeHelper.formatTime(cur.endTimeMs)
-            binding.tvPlayerElapsedTime.text = DeviceModeHelper.formatDuration((now - cur.startTimeMs).coerceAtLeast(0L))
+            updateLiveProgressTimes(cur.startTimeMs, cur.endTimeMs, now)
             binding.pbLiveEpg.visibility = View.VISIBLE
             binding.pbLiveEpg.progress = cur.progressPercent(now)
         } else {
             binding.tvPlayerProgramNow.text = ch.group
             binding.tvLiveStartTime.text = "◀ -${step}с"
             binding.tvLiveEndTime.text = "+${step}с ▶"
+            binding.tvLiveEndTime.contentDescription = null
             binding.tvPlayerElapsedTime.text = ""
             binding.pbLiveEpg.visibility = View.VISIBLE
             binding.pbLiveEpg.progress = 100
         }
 
         val nxt = nowNext.next
-        if (nxt != null && prefs.showNextProgram) {
+        if (nxt != null && prefs.showNextProgram && DeviceModeHelper.isTvMode(this, prefs)) {
             binding.tvPlayerProgramNext.text = "Далее ${DeviceModeHelper.formatTime(nxt.startTimeMs)}: ${nxt.title}"
             binding.tvPlayerProgramNext.visibility = View.VISIBLE
         } else {
@@ -766,19 +802,39 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
             val nowNext = app.repository.getNowNextCached(ch)
             nowNext.current?.let {
                 binding.pbLiveEpg.progress = it.progressPercent(now)
-                binding.tvPlayerElapsedTime.text = DeviceModeHelper.formatDuration((now - it.startTimeMs).coerceAtLeast(0L))
+                updateLiveProgressTimes(it.startTimeMs, it.endTimeMs, now)
             }
-        } else if (!isSeeking && engine.isSeekable()) {
-            val dur = engine.getDurationMs()
-            val pos = engine.getCurrentPositionMs()
-            if (dur > 0L) {
-                binding.vodSeekContainer.visibility = View.VISIBLE
-                binding.seekBarPlayer.max = dur.toInt()
-                binding.seekBarPlayer.progress = pos.toInt()
-                binding.tvSeekCurrent.text = DeviceModeHelper.formatDuration(pos)
-                binding.tvSeekDuration.text = DeviceModeHelper.formatDuration(dur)
+        } else if (!isSeeking) {
+            val duration = engine.getDurationMs()
+            binding.seekBarPlayer.isEnabled = engine.isSeekable()
+            if (duration > 0L) {
+                val position = engine.getCurrentPositionMs().coerceIn(0L, duration)
+                binding.seekBarPlayer.progress = (position * binding.seekBarPlayer.max / duration).toInt()
+                updateSeekTimes(position, duration)
+            } else {
+                binding.seekBarPlayer.progress = 0
+                binding.tvSeekCurrent.text = "—"
+                binding.tvSeekDuration.text = "—"
             }
         }
+    }
+
+    private fun updateLiveProgressTimes(start: Long, end: Long, now: Long) {
+        val duration = (end - start).coerceAtLeast(0L)
+        val elapsed = (now - start).coerceIn(0L, duration)
+        val remaining = DeviceModeHelper.formatDuration(duration - elapsed)
+        val total = DeviceModeHelper.formatDuration(duration)
+        binding.tvPlayerElapsedTime.text = DeviceModeHelper.formatDuration(elapsed)
+        binding.tvLiveEndTime.text = "−$remaining / $total"
+        binding.tvLiveEndTime.contentDescription = "Осталось $remaining, длительность $total"
+    }
+
+    private fun updateSeekTimes(position: Long, duration: Long) {
+        binding.tvSeekCurrent.text = DeviceModeHelper.formatDuration(position)
+        val remaining = DeviceModeHelper.formatDuration((duration - position).coerceAtLeast(0L))
+        val total = DeviceModeHelper.formatDuration(duration)
+        binding.tvSeekDuration.text = "−$remaining / $total"
+        binding.tvSeekDuration.contentDescription = "Осталось $remaining, длительность $total"
     }
 
     private fun saveVodProgressIfNeeded() {
@@ -1014,6 +1070,11 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
             return
         }
 
+        if (ch.contentType != ContentType.LIVE || (isArchiveMode && timeshiftAnchorEpochSec <= 0L)) {
+            showGesturePill("Этот поток не поддерживает перемотку")
+            return
+        }
+
         // 2. Live channel with Archive / Catch-up -> seamless Timeshift jump!
         if (ch.contentType == ContentType.LIVE && app.repository.channelHasArchive(ch)) {
             val nowSec = System.currentTimeMillis() / 1000L
@@ -1139,6 +1200,21 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (isOsdVisible && !isPopupOpen) {
             scheduleHideOsd()
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && isOsdInteractive &&
+            binding.seekBarPlayer.hasFocus() && !isScreenLocked &&
+            !isAnyDrawerOpen() && !isSplitEpgMode && !isPopupOpen
+        ) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    performSmartSeek(-prefs.seekStepSeconds)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    performSmartSeek(prefs.seekStepSeconds)
+                    return true
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -1311,7 +1387,7 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
         }
 
         // INTERACTIVE BOTTOM OSD (opened via the OK button):
-        // - Progress bar focused: LEFT/RIGHT seeks ±step (from Settings, default 10s), DOWN -> buttons row
+        // - Progress bar focused: LEFT/RIGHT seeks ±step (from Settings, default 30s), DOWN -> buttons row
         // - Buttons row focused: LEFT/RIGHT moves across buttons (Pause, Menu, Info, Fav, Subtitles, Audio...), UP -> Progress bar!
         if (isOsdVisible && isOsdInteractive) {
             scheduleHideOsd()
@@ -1338,7 +1414,6 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
                 if (binding.vodSeekContainer.visibility == View.VISIBLE) {
                     binding.seekBarPlayer.requestFocus()
                 } else {
-                    binding.liveProgressRow.visibility = View.VISIBLE
                     binding.liveProgressRow.requestFocus()
                 }
                 return true

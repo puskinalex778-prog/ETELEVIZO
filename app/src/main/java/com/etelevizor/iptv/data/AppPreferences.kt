@@ -228,7 +228,7 @@ class AppPreferences(context: Context) {
 
     /** Seek step in seconds for Archive, VOD, and Live Timeshift rewind/forward */
     var seekStepSeconds: Int
-        get() = prefs.getInt("seek_step_seconds", 10)
+        get() = prefs.getInt("seek_step_seconds", 30)
         set(v) = prefs.edit().putInt("seek_step_seconds", v.coerceIn(5, 120)).apply()
 
     // ==================== REMOTE CONTROL & GESTURES ====================
