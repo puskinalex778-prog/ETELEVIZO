@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -37,6 +38,8 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+data class PlaybackStream(val url: String, val userAgent: String, val referer: String)
 
 interface DualPlayerListener {
     fun onBuffering(isBuffering: Boolean)
@@ -75,6 +78,15 @@ class DualPlayerEngine(
     private var currentReferer: String = ""
     private var currentAspectRatio: AspectRatioMode = prefs.defaultAspectRatio
     private var currentSpeed: Float = 1.0f
+    private var originalStream: PlaybackStream? = null
+    private var preferredEngine: PlayerEngineType? = null
+    private var liveBackups: (() -> List<PlaybackStream>)? = null
+    private val attemptedUrls = mutableSetOf<String>()
+    private var playbackRequested = false
+    private var restartAfterPause = false
+    private var lastLivePosition = 0L
+    private var lastLiveProgressAt = 0L
+    private var healthySince = 0L
     private var retryCount: Int = 0
     private var hasTriedFallback: Boolean = false
     private var hasTriedAudioTrackRescue: Boolean = false
@@ -82,18 +94,49 @@ class DualPlayerEngine(
 
     private var retryRunnable: Runnable? = null
     private var audioWatchdogRunnable: Runnable? = null
+    private val liveWatchdog = object : Runnable {
+        override fun run() {
+            if (isReleased || !playbackRequested || liveBackups == null || !prefs.autoReconnect) return
+            val now = SystemClock.elapsedRealtime()
+            val position = getCurrentPositionMs()
+            val suppressed = activeEngine == PlayerEngineType.EXOPLAYER &&
+                exoPlayer?.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            if (suppressed || (isPlaying() && position != lastLivePosition)) {
+                lastLiveProgressAt = now
+                if (suppressed) {
+                    healthySince = 0L
+                } else {
+                    if (healthySince == 0L) healthySince = now
+                    if (now - healthySince >= 20_000L) retryCount = 0
+                }
+            } else if (now - lastLiveProgressAt >= 18_000L) {
+                handlePlaybackFailure("Поток перестал отвечать")
+                return
+            } else {
+                healthySince = 0L
+            }
+            lastLivePosition = position
+            mainHandler.postDelayed(this, 2_000L)
+        }
+    }
 
     fun play(
         url: String,
         userAgent: String = "",
         referer: String = "",
         preferredEngine: PlayerEngineType? = null,
-        resumeMs: Long = 0L
+        resumeMs: Long = 0L,
+        liveBackups: (() -> List<PlaybackStream>)? = null
     ) {
         cancelPendingRetry()
-        currentUrl = url
-        currentUserAgent = userAgent.ifBlank { prefs.defaultUserAgent }
-        currentReferer = referer
+        val stream = PlaybackStream(url, userAgent, referer)
+        originalStream = stream
+        this.preferredEngine = preferredEngine
+        this.liveBackups = liveBackups
+        attemptedUrls.clear()
+        selectStream(stream)
+        playbackRequested = true
+        restartAfterPause = false
         retryCount = 0
         hasTriedFallback = false
         hasTriedAudioTrackRescue = false
@@ -120,6 +163,19 @@ class DualPlayerEngine(
         startWithEngine(chosen, resumeMs)
     }
 
+    private fun selectStream(stream: PlaybackStream) {
+        currentUrl = stream.url
+        currentUserAgent = stream.userAgent.ifBlank { prefs.defaultUserAgent }
+        currentReferer = stream.referer
+        attemptedUrls.add(stream.url)
+    }
+
+    fun retryCurrent() {
+        val stream = originalStream ?: return
+        val position = if (liveBackups == null) getCurrentPositionMs() else 0L
+        play(stream.url, stream.userAgent, stream.referer, preferredEngine, position, liveBackups)
+    }
+
     fun switchEngine(engine: PlayerEngineType) {
         if (engine == PlayerEngineType.EXTERNAL) {
             openInExternalPlayer(context, currentUrl, "")
@@ -127,6 +183,8 @@ class DualPlayerEngine(
         }
         val pos = getCurrentPositionMs()
         cancelPendingRetry()
+        playbackRequested = true
+        restartAfterPause = false
         retryCount = 0
         hasTriedAudioTrackRescue = false
         hasTriedFallback = (engine == PlayerEngineType.LIBVLC)
@@ -149,6 +207,13 @@ class DualPlayerEngine(
         activeEngine = engine
         listener.onEngineChanged(engine)
         listener.onBuffering(true)
+        mainHandler.removeCallbacks(liveWatchdog)
+        if (liveBackups != null && prefs.autoReconnect && engine != PlayerEngineType.EXTERNAL) {
+            lastLivePosition = 0L
+            lastLiveProgressAt = SystemClock.elapsedRealtime()
+            healthySince = 0L
+            mainHandler.postDelayed(liveWatchdog, 2_000L)
+        }
 
         when (engine) {
             PlayerEngineType.EXOPLAYER -> {
@@ -272,14 +337,14 @@ class DualPlayerEngine(
                     when (playbackState) {
                         Player.STATE_BUFFERING -> listener.onBuffering(true)
                         Player.STATE_READY -> {
-                            retryCount = 0
+                            if (liveBackups == null) retryCount = 0
                             listener.onBuffering(false)
                             emitExoStats(created)
                             scheduleAudioHealthCheck(created)
                         }
                         Player.STATE_ENDED -> {
                             listener.onBuffering(false)
-                            listener.onPlaybackEnded()
+                            handleEndOfStream()
                         }
                         else -> Unit
                     }
@@ -471,7 +536,7 @@ class DualPlayerEngine(
                             listener.onBuffering(event.buffering < 99.5f)
                         }
                         MediaPlayer.Event.Playing -> {
-                            retryCount = 0
+                            if (liveBackups == null) retryCount = 0
                             listener.onBuffering(false)
                             listener.onPlayingChanged(true)
                             if (prefs.softwareVolumeBoost > 100) {
@@ -484,7 +549,7 @@ class DualPlayerEngine(
                         }
                         MediaPlayer.Event.EndReached -> {
                             listener.onBuffering(false)
-                            listener.onPlaybackEnded()
+                            handleEndOfStream()
                         }
                         MediaPlayer.Event.EncounteredError -> {
                             handlePlaybackFailure("Ошибка воспроизведения LibVLC")
@@ -549,40 +614,67 @@ class DualPlayerEngine(
     }
 
     // ==================== ERROR HANDLING, FALLBACK & AUTO-RECONNECT ====================
+    private fun handleEndOfStream() {
+        if (liveBackups != null && prefs.autoReconnect) {
+            handlePlaybackFailure("Прямой эфир прервался")
+        } else {
+            listener.onPlaybackEnded()
+        }
+    }
+
     private fun handlePlaybackFailure(message: String) {
-        if (isReleased) return
+        if (isReleased || retryRunnable != null || !playbackRequested) return
+        mainHandler.removeCallbacks(liveWatchdog)
+        val resume = if (liveBackups == null) getCurrentPositionMs() else 0L
         listener.onBuffering(false)
 
         // 1. Try automatic fallback from ExoPlayer -> LibVLC
         if (activeEngine == PlayerEngineType.EXOPLAYER && prefs.autoFallbackToLibVlc && !hasTriedFallback) {
             hasTriedFallback = true
             listener.onError(message, willRetry = true, switchedToLibVlc = true)
-            startWithEngine(PlayerEngineType.LIBVLC, 0L)
+            startWithEngine(PlayerEngineType.LIBVLC, resume)
             return
         }
 
-        // 2. Auto-reconnect if configured
+        // Retry once on a URL before trying another copy of the same live channel.
+        val backup = if (prefs.autoReconnect && retryCount > 0 && attemptedUrls.size < 4) {
+            liveBackups?.invoke()?.firstOrNull { it.url !in attemptedUrls }
+        } else null
+        if (backup != null) {
+            selectStream(backup)
+            retryCount = 0
+            listener.onError("Подключаю резервный поток…", willRetry = true, switchedToLibVlc = false)
+            scheduleRetry(0L)
+            return
+        }
         if (prefs.autoReconnect && retryCount < prefs.reconnectAttempts) {
             retryCount++
             listener.onError(
-                "$message (попытка $retryCount/${prefs.reconnectAttempts})",
+                "Переподключение $retryCount/${prefs.reconnectAttempts}: $message",
                 willRetry = true,
                 switchedToLibVlc = false
             )
-            cancelPendingRetry()
-            val runnable = Runnable {
-                if (!isReleased) {
-                    startWithEngine(activeEngine, 0L)
-                }
-            }
-            retryRunnable = runnable
-            mainHandler.postDelayed(runnable, prefs.reconnectDelaySec * 1000L)
+            scheduleRetry(resume)
         } else {
+            playbackRequested = false
+            restartAfterPause = true
+            if (liveBackups != null) stopInternal()
             listener.onError(message, willRetry = false, switchedToLibVlc = false)
         }
     }
 
+    private fun scheduleRetry(resume: Long) {
+        cancelPendingRetry()
+        val runnable = Runnable {
+            retryRunnable = null
+            if (!isReleased && playbackRequested) startWithEngine(activeEngine, resume)
+        }
+        retryRunnable = runnable
+        mainHandler.postDelayed(runnable, prefs.reconnectDelaySec * 1000L)
+    }
+
     private fun cancelPendingRetry() {
+        mainHandler.removeCallbacks(liveWatchdog)
         retryRunnable?.let { mainHandler.removeCallbacks(it) }
         retryRunnable = null
         audioWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -591,7 +683,16 @@ class DualPlayerEngine(
 
     // ==================== PLAYBACK CONTROLS ====================
     fun togglePlayPause(): Boolean {
-        return when (activeEngine) {
+        if (playbackRequested && (liveBackups != null || retryRunnable != null)) {
+            pause()
+            listener.onBuffering(false)
+            return false
+        }
+        if (restartAfterPause) {
+            retryCurrent()
+            return true
+        }
+        val playing = when (activeEngine) {
             PlayerEngineType.EXOPLAYER -> {
                 val p = exoPlayer ?: return false
                 if (p.isPlaying) {
@@ -610,6 +711,15 @@ class DualPlayerEngine(
             }
             PlayerEngineType.EXTERNAL -> false
         }
+        playbackRequested = playing
+        if (playing && liveBackups != null && prefs.autoReconnect) {
+            lastLivePosition = getCurrentPositionMs()
+            lastLiveProgressAt = SystemClock.elapsedRealtime()
+            healthySince = 0L
+            mainHandler.removeCallbacks(liveWatchdog)
+            mainHandler.postDelayed(liveWatchdog, 2_000L)
+        }
+        return playing
     }
 
     fun isPlaying(): Boolean = when (activeEngine) {
@@ -937,6 +1047,9 @@ class DualPlayerEngine(
     }
 
     fun pause() {
+        restartAfterPause = restartAfterPause || retryRunnable != null
+        playbackRequested = false
+        cancelPendingRetry()
         exoPlayer?.pause()
         vlcPlayer?.pause()
     }

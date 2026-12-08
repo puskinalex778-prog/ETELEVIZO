@@ -21,10 +21,13 @@ import com.etelevizor.iptv.data.FreeEpgPreset
 import com.etelevizor.iptv.data.FreePlaylistPreset
 import com.etelevizor.iptv.data.FreePlaylistScanner
 import com.etelevizor.iptv.data.FreePlaylistsCatalog
+import com.etelevizor.iptv.data.PlaylistGroupPreview
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import com.etelevizor.iptv.model.DeviceMode
 import com.etelevizor.iptv.model.PlaylistSource
 import com.etelevizor.iptv.model.PlaylistType
@@ -93,7 +96,7 @@ object Dialogs {
         MaterialAlertDialogBuilder(context)
             .setTitle("Добавить плейлист по ссылке")
             .setView(wrapScroll(context, container))
-            .setPositiveButton("Загрузить") { _, _ ->
+            .setPositiveButton("Предпросмотр") { _, _ ->
                 val url = etUrl.text.toString().trim()
                 if (url.isBlank()) {
                     Toast.makeText(context, "Введите ссылку на плейлист", Toast.LENGTH_SHORT).show()
@@ -108,6 +111,59 @@ object Dialogs {
             }
             .setNegativeButton("Отмена", null)
             .show()
+    }
+
+    suspend fun selectPlaylistGroups(
+        context: Context,
+        groups: List<PlaylistGroupPreview>
+    ): Set<String>? = suspendCancellableCoroutine { continuation ->
+        val checked = BooleanArray(groups.size) { true }
+        val total = groups.sumOf { it.count }
+        val title = TextView(context).apply {
+            val pad = (24 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            textSize = 18f
+            setTextColor(context.getColor(R.color.text_primary))
+        }
+        val labels = groups.map { group ->
+            "${group.name} (${group.count})\n${group.examples.joinToString(" · ")}"
+        }.toTypedArray()
+        val dialog = MaterialAlertDialogBuilder(context)
+            .setCustomTitle(title)
+            .setMultiChoiceItems(labels, checked) { _, index, selected -> checked[index] = selected }
+            .setPositiveButton("Добавить", null)
+            .setNeutralButton("Снять выбор", null)
+            .setNegativeButton("Отмена", null)
+            .create()
+        dialog.setOnDismissListener {
+            if (continuation.isActive) continuation.resume(null)
+        }
+        dialog.show()
+        val add = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+        val selectAll = dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL)
+        fun updateSelection() {
+            val count = groups.indices.sumOf { if (checked[it]) groups[it].count else 0 }
+            title.text = "Предпросмотр\nВыбрано $count из $total · групп ${checked.count { it }} из ${groups.size}"
+            add.isEnabled = count > 0
+            selectAll.text = if (checked.all { it }) "Снять выбор" else "Выбрать все"
+        }
+        dialog.listView.setOnItemClickListener { _, _, index, _ ->
+            checked[index] = dialog.listView.isItemChecked(index)
+            updateSelection()
+        }
+        selectAll.setOnClickListener {
+            val select = !checked.all { it }
+            checked.fill(select)
+            checked.indices.forEach { dialog.listView.setItemChecked(it, select) }
+            updateSelection()
+        }
+        add.setOnClickListener {
+            val selection = groups.indices.filter { checked[it] }.map { groups[it].name }.toSet()
+            if (continuation.isActive) continuation.resume(selection)
+            dialog.dismiss()
+        }
+        updateSelection()
+        continuation.invokeOnCancellation { android.os.Handler(android.os.Looper.getMainLooper()).post { dialog.dismiss() } }
     }
 
     fun showFreePlaylistsSearchDialog(

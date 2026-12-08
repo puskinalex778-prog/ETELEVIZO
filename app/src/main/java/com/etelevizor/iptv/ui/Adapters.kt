@@ -45,7 +45,7 @@ class ChannelAdapter(
     fun getItems(): List<Channel> = items
 
     override fun getItemViewType(position: Int): Int = when (viewStyle) {
-        ViewStyle.LIST -> 0
+        ViewStyle.LIST, ViewStyle.GUIDE -> 0
         ViewStyle.GRID -> 1
         ViewStyle.COMPACT -> 2
     }
@@ -111,7 +111,10 @@ class ChannelAdapter(
                     holder.pbEpg.visibility = View.GONE
                 }
             } else {
-                holder.tvEpg.text = channel.group
+                holder.tvEpg.text = if (viewStyle == ViewStyle.GUIDE) {
+                    nowNext.next?.let { "Далее ${DeviceModeHelper.formatTime(it.startTimeMs)}  ${it.title}" }
+                        ?: "Нет данных телепрограммы"
+                } else channel.group
                 holder.tvEpg.visibility = View.VISIBLE
                 holder.pbEpg.visibility = View.GONE
             }

@@ -181,6 +181,10 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <include
+        android:id="@+id/continueWatching"
+        layout="@layout/continue_watching" />
+
     <ProgressBar
         android:id="@+id/tilesLoadingBar"
         style="?android:attr/progressBarStyleHorizontal"

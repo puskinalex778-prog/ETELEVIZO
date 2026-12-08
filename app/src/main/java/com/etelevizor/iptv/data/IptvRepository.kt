@@ -3,7 +3,15 @@ package com.etelevizor.iptv.data
 import android.content.Context
 import android.net.Uri
 import com.etelevizor.iptv.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -11,8 +19,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+data class ChannelCheckSummary(val available: Int, val unavailable: Int, val unknown: Int)
+
+data class PlaylistGroupPreview(val name: String, val count: Int, val examples: List<String>)
 
 class IptvRepository(
     private val context: Context,
@@ -20,6 +33,11 @@ class IptvRepository(
     private val epgDb: EpgDatabase,
     private val httpClient: OkHttpClient
 ) {
+    private val playlistLock = Any()
+    private val channelProbeClient = httpClient.newBuilder()
+        .callTimeout(5, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
     private val cacheDir = File(context.filesDir, "playlists_cache").apply { mkdirs() }
     private val localPlaylistsDir = File(context.filesDir, "local_m3u").apply { mkdirs() }
     private val xtreamClient = XtreamApiClient(httpClient)
@@ -38,7 +56,10 @@ class IptvRepository(
     )
 
     // ==================== CHANNEL CACHE LOAD / SAVE ====================
-    suspend fun loadAllChannels(forceDiskReload: Boolean = false): List<Channel> = withContext(Dispatchers.IO) {
+    suspend fun loadAllChannels(
+        forceDiskReload: Boolean = false,
+        includeUnavailable: Boolean = false
+    ): List<Channel> = withContext(Dispatchers.IO) {
         val playlists = prefs.getPlaylists().filter { it.enabled }
         val activeId = prefs.activePlaylistId
         val targetPlaylists = if (activeId == "ALL") playlists else playlists.filter { it.id == activeId }
@@ -51,11 +72,85 @@ class IptvRepository(
             }
             result.addAll(list)
         }
-        result
+        if (includeUnavailable || !prefs.hideUnavailableChannels) result else {
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            val unavailable = prefs.getChannelCheckResults()
+            result.filterNot { it.contentType == ContentType.LIVE && (unavailable[it.id] ?: 0L) > cutoff }
+        }
     }
 
-    suspend fun getAllEnabledChannelsAcrossAllPlaylists(): List<Channel> = withContext(Dispatchers.IO) {
-        val playlists = prefs.getPlaylists().filter { it.enabled }
+    suspend fun checkLiveChannels(
+        channels: List<Channel>,
+        onProgress: suspend (Int, Int) -> Unit
+    ): ChannelCheckSummary = withContext(Dispatchers.IO) {
+        val candidates = channels.filter { it.contentType == ContentType.LIVE }.distinctBy { it.id }
+            .groupBy { Triple(it.streamUrl, it.userAgent, it.referer) }.values
+        val outcomes = mutableMapOf<String, Boolean?>()
+        val total = candidates.sumOf { it.size }
+        var checked = 0
+        for (batch in candidates.chunked(8)) {
+            val results = coroutineScope {
+                batch.map { copies -> async { copies to probeChannel(copies.first()) } }.awaitAll()
+            }
+            for ((copies, status) in results) {
+                copies.forEach { outcomes[it.id] = status }
+                checked += copies.size
+            }
+            onProgress(checked, total)
+        }
+        ensureActive()
+        val now = System.currentTimeMillis()
+        val cutoff = now - 24 * 60 * 60 * 1000L
+        synchronized(playlistLock) {
+            val unavailable = prefs.getChannelCheckResults().filterValues { it > cutoff }.toMutableMap()
+            outcomes.forEach { (id, available) ->
+                when (available) {
+                    true, null -> unavailable.remove(id)
+                    false -> unavailable[id] = now
+                }
+            }
+            prefs.saveChannelCheckResults(unavailable)
+        }
+        ChannelCheckSummary(
+            outcomes.values.count { it == true },
+            outcomes.values.count { it == false },
+            outcomes.values.count { it == null }
+        )
+    }
+
+    private fun probeChannel(channel: Channel): Boolean? {
+        val url = channel.streamUrl.toHttpUrlOrNull() ?: return null
+        return try {
+            val request = Request.Builder().url(url)
+                .header("User-Agent", channel.userAgent.ifBlank { prefs.defaultUserAgent })
+            if (channel.referer.isNotBlank()) request.header("Referer", channel.referer)
+            channelProbeClient.newCall(request.build()).execute().use { response ->
+                if (response.code in setOf(401, 403, 404, 410, 451)) return false
+                if (!response.isSuccessful) return null
+                val body = response.body ?: return null
+                val contentType = body.contentType()
+                if (contentType?.subtype in setOf("html", "xhtml+xml", "json")) return false
+                val bytes = response.peekBody(512).bytes()
+                if (bytes.isEmpty()) return null
+                val prefix = bytes.toString(Charsets.UTF_8).trimStart('﻿').trimStart()
+                when {
+                    prefix.startsWith("<!doctype html", true) || prefix.startsWith("<html", true) -> false
+                    contentType?.type in setOf("video", "audio") -> true
+                    prefix.startsWith("#EXTM3U") && prefix.contains("#EXT-X-") -> true
+                    contentType?.subtype in setOf("vnd.apple.mpegurl", "x-mpegurl", "dash+xml") -> true
+                    bytes[0] == 0x47.toByte() -> true
+                    else -> null
+                }
+            }
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    suspend fun getAllEnabledChannelsAcrossAllPlaylists(playlistIds: Set<String>? = null): List<Channel> = withContext(Dispatchers.IO) {
+        val playlists = prefs.getPlaylists().filter { it.enabled && (playlistIds == null || it.id in playlistIds) }
         val result = mutableListOf<Channel>()
         for (p in playlists) {
             val list = memoryChannels[p.id]?.takeIf { it.isNotEmpty() }
@@ -98,42 +193,48 @@ class IptvRepository(
         url: String,
         epgUrl: String = "",
         userAgent: String = "",
-        referer: String = ""
-    ): Result<PlaylistSource> = withContext(Dispatchers.IO) {
-        val id = UUID.randomUUID().toString().take(12)
-        val source = PlaylistSource(
-            id = id,
+        referer: String = "",
+        selectGroups: suspend (List<PlaylistGroupPreview>) -> Set<String>?
+    ): Result<PlaylistSource>? = addWithPreview(
+        PlaylistSource(
+            id = UUID.randomUUID().toString().take(12),
             name = name.ifBlank { "M3U плейлист" },
             type = PlaylistType.M3U_URL,
             url = url.trim(),
             epgUrl = epgUrl.trim(),
             userAgent = userAgent.trim(),
             referer = referer.trim()
-        )
-        refreshPlaylist(source)
-    }
+        ),
+        selectGroups
+    )
 
     suspend fun addLocalM3uPlaylist(
         name: String,
-        uri: Uri
-    ): Result<PlaylistSource> = withContext(Dispatchers.IO) {
+        uri: Uri,
+        selectGroups: suspend (List<PlaylistGroupPreview>) -> Set<String>?
+    ): Result<PlaylistSource>? = withContext(Dispatchers.IO) {
+        val id = UUID.randomUUID().toString().take(12)
+        val destFile = File(localPlaylistsDir, "$id.m3u")
+        var saved = false
         try {
-            val id = UUID.randomUUID().toString().take(12)
-            val destFile = File(localPlaylistsDir, "$id.m3u")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: return@withContext Result.failure(IllegalStateException("Не удалось прочитать файл"))
-
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Не удалось прочитать файл")
+            input.use { stream ->
+                destFile.outputStream().use { stream.copyTo(it) }
+            }
             val source = PlaylistSource(
                 id = id,
                 name = name.ifBlank { "Локальный M3U" },
                 type = PlaylistType.M3U_FILE,
                 localPath = destFile.absolutePath
             )
-            saveOrUpdatePlaylistMeta(source)
-            refreshPlaylist(source)
+            addWithPreview(source, selectGroups).also { saved = it?.isSuccess == true }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            if (!saved && getPlaylistById(id) == null) destFile.delete()
         }
     }
 
@@ -142,23 +243,45 @@ class IptvRepository(
         serverUrl: String,
         username: String,
         password: String,
-        userAgent: String = ""
-    ): Result<PlaylistSource> = withContext(Dispatchers.IO) {
-        val id = UUID.randomUUID().toString().take(12)
+        userAgent: String = "",
+        selectGroups: suspend (List<PlaylistGroupPreview>) -> Set<String>?
+    ): Result<PlaylistSource>? {
         val normalizedServer = serverUrl.trim().let {
-            if (!it.startsWith("http://", true) && !it.startsWith("https://", true)) "http://$it" else it
+            if (it.startsWith("http://", true) || it.startsWith("https://", true)) it else "http://$it"
         }.trimEnd('/')
-        val source = PlaylistSource(
-            id = id,
-            name = name.ifBlank { "Xtream IPTV" },
-            type = PlaylistType.XTREAM,
-            xtreamServer = normalizedServer,
-            xtreamUsername = username.trim(),
-            xtreamPassword = password.trim(),
-            userAgent = userAgent.trim()
+        return addWithPreview(
+            PlaylistSource(
+                id = UUID.randomUUID().toString().take(12),
+                name = name.ifBlank { "Xtream IPTV" },
+                type = PlaylistType.XTREAM,
+                xtreamServer = normalizedServer,
+                xtreamUsername = username.trim(),
+                xtreamPassword = password.trim(),
+                userAgent = userAgent.trim()
+            ),
+            selectGroups
         )
-        saveOrUpdatePlaylistMeta(source)
-        refreshPlaylist(source)
+    }
+
+    private suspend fun addWithPreview(
+        source: PlaylistSource,
+        selectGroups: suspend (List<PlaylistGroupPreview>) -> Set<String>?
+    ): Result<PlaylistSource>? = withContext(Dispatchers.IO) {
+        try {
+            val (loaded, channels) = loadPlaylist(source)
+            check(channels.isNotEmpty()) { "В плейлисте нет каналов или видео" }
+            val groups = channels.groupBy { it.group }.map { (name, entries) ->
+                PlaylistGroupPreview(name, entries.size, entries.asSequence().map { it.name }.distinct().take(3).toList())
+            }.sortedBy { it.name.lowercase() }
+            val selected = withContext(Dispatchers.Main) { selectGroups(groups) } ?: return@withContext null
+            ensureActive()
+            val includedGroups = selected.takeUnless { selected.size == groups.size }
+            Result.success(storePlaylist(loaded.copy(includedGroups = includedGroups), channels))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     /**
@@ -263,94 +386,87 @@ class IptvRepository(
     }
 
     suspend fun refreshPlaylist(playlist: PlaylistSource): Result<PlaylistSource> = withContext(Dispatchers.IO) {
+        val before = getPlaylistById(playlist.id)
         try {
-            val updated: PlaylistSource
-            val channels: List<Channel>
-
-            when (playlist.type) {
-                PlaylistType.M3U_URL -> {
-                    val ua = playlist.userAgent.ifBlank { prefs.defaultUserAgent }
-                    val reqBuilder = Request.Builder().url(playlist.url).header("User-Agent", ua)
-                    if (playlist.referer.isNotBlank()) reqBuilder.header("Referer", playlist.referer)
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException("Ошибка загрузки M3U (HTTP ${resp.code})")
-                        }
-                        val bodyStream = resp.body?.byteStream()
-                            ?: throw IllegalStateException("Пустой ответ от сервера")
-                        val parsed = M3uParser.parse(
-                            inputStream = bodyStream,
-                            playlistId = playlist.id,
-                            playlistUserAgent = playlist.userAgent,
-                            playlistReferer = playlist.referer,
-                            playlistCatchupType = playlist.catchupType,
-                            playlistCatchupDays = playlist.catchupDays
-                        )
-                        channels = parsed.channels
-                        val detectedEpg = playlist.epgUrl.ifBlank { parsed.epgUrls.firstOrNull().orEmpty() }
-                        updated = playlist.copy(
-                            epgUrl = detectedEpg,
-                            catchupType = playlist.catchupType.ifBlank { parsed.defaultCatchupType },
-                            catchupDays = if (playlist.catchupDays > 0) playlist.catchupDays else parsed.defaultCatchupDays,
-                            lastUpdated = System.currentTimeMillis(),
-                            channelCount = channels.count { it.contentType == ContentType.LIVE },
-                            vodCount = channels.count { it.contentType == ContentType.MOVIE },
-                            seriesCount = channels.count { it.contentType == ContentType.SERIES }
-                        )
-                    }
-                }
-
-                PlaylistType.M3U_FILE -> {
-                    val file = File(playlist.localPath)
-                    if (!file.exists()) {
-                        throw IllegalStateException("Файл плейлиста не найден")
-                    }
-                    FileInputStream(file).use { fis ->
-                        val parsed = M3uParser.parse(
-                            inputStream = fis,
-                            playlistId = playlist.id,
-                            playlistUserAgent = playlist.userAgent,
-                            playlistReferer = playlist.referer,
-                            playlistCatchupType = playlist.catchupType,
-                            playlistCatchupDays = playlist.catchupDays
-                        )
-                        channels = parsed.channels
-                        val detectedEpg = playlist.epgUrl.ifBlank { parsed.epgUrls.firstOrNull().orEmpty() }
-                        updated = playlist.copy(
-                            epgUrl = detectedEpg,
-                            lastUpdated = System.currentTimeMillis(),
-                            channelCount = channels.count { it.contentType == ContentType.LIVE },
-                            vodCount = channels.count { it.contentType == ContentType.MOVIE },
-                            seriesCount = channels.count { it.contentType == ContentType.SERIES }
-                        )
-                    }
-                }
-
-                PlaylistType.XTREAM -> {
-                    val xt = xtreamClient.loadAll(playlist, prefs.defaultUserAgent)
-                    channels = xt.channels
-                    updated = playlist.copy(
-                        epgUrl = playlist.epgUrl.ifBlank { xt.epgUrl },
-                        lastUpdated = System.currentTimeMillis(),
-                        channelCount = xt.liveCount,
-                        vodCount = xt.vodCount,
-                        seriesCount = xt.seriesCount,
-                        accountExpiry = xt.expiryText
-                    )
-                }
-            }
-
+            val (loaded, channels) = loadPlaylist(playlist)
             if (playlist.type == PlaylistType.M3U_URL && channels.isEmpty()) {
                 throw IllegalStateException("В ответе нет каналов M3U")
             }
-            writeChannelsToDisk(updated.id, channels)
-            memoryChannels[updated.id] = channels
-            saveOrUpdatePlaylistMeta(updated)
-            Result.success(updated)
+            ensureActive()
+            val stored = synchronized(playlistLock) {
+                check(getPlaylistById(playlist.id) == before) { "Плейлист изменился во время обновления" }
+                storePlaylist(loaded, channels)
+            }
+            Result.success(stored)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
+
+    private suspend fun loadPlaylist(playlist: PlaylistSource): Pair<PlaylistSource, List<Channel>> =
+        when (playlist.type) {
+            PlaylistType.M3U_URL -> {
+                val ua = playlist.userAgent.ifBlank { prefs.defaultUserAgent }
+                val request = Request.Builder().url(playlist.url).header("User-Agent", ua)
+                if (playlist.referer.isNotBlank()) request.header("Referer", playlist.referer)
+                httpClient.newCall(request.build()).execute().use { response ->
+                    check(response.isSuccessful) { "Ошибка загрузки M3U (HTTP ${response.code})" }
+                    val stream = response.body?.byteStream() ?: error("Пустой ответ от сервера")
+                    parseM3uPlaylist(playlist, stream, readCatchupDefaults = true)
+                }
+            }
+            PlaylistType.M3U_FILE -> {
+                val file = File(playlist.localPath)
+                check(file.exists()) { "Файл плейлиста не найден" }
+                FileInputStream(file).use { parseM3uPlaylist(playlist, it, readCatchupDefaults = false) }
+            }
+            PlaylistType.XTREAM -> {
+                val xt = xtreamClient.loadAll(playlist, prefs.defaultUserAgent)
+                playlist.copy(
+                    epgUrl = playlist.epgUrl.ifBlank { xt.epgUrl },
+                    accountExpiry = xt.expiryText
+                ) to xt.channels
+            }
+        }
+
+    private fun parseM3uPlaylist(
+        playlist: PlaylistSource,
+        stream: InputStream,
+        readCatchupDefaults: Boolean
+    ): Pair<PlaylistSource, List<Channel>> {
+        val parsed = M3uParser.parse(
+            inputStream = stream,
+            playlistId = playlist.id,
+            playlistUserAgent = playlist.userAgent,
+            playlistReferer = playlist.referer,
+            playlistCatchupType = playlist.catchupType,
+            playlistCatchupDays = playlist.catchupDays
+        )
+        val updated = playlist.copy(epgUrl = playlist.epgUrl.ifBlank { parsed.epgUrls.firstOrNull().orEmpty() })
+        return (if (readCatchupDefaults) updated.copy(
+            catchupType = playlist.catchupType.ifBlank { parsed.defaultCatchupType },
+            catchupDays = if (playlist.catchupDays > 0) playlist.catchupDays else parsed.defaultCatchupDays
+        ) else updated) to parsed.channels
+    }
+
+    private fun storePlaylist(loaded: PlaylistSource, channels: List<Channel>): PlaylistSource =
+        synchronized(playlistLock) {
+            val included = loaded.includedGroups
+            val kept = if (included == null) channels else channels.filter { it.group in included }
+            check(included == null || kept.isNotEmpty()) { "Выбранные группы больше не найдены в источнике" }
+            val updated = loaded.copy(
+                lastUpdated = System.currentTimeMillis(),
+                channelCount = kept.count { it.contentType == ContentType.LIVE },
+                vodCount = kept.count { it.contentType == ContentType.MOVIE },
+                seriesCount = kept.count { it.contentType == ContentType.SERIES }
+            )
+            writeChannelsToDisk(updated.id, kept)
+            memoryChannels[updated.id] = kept
+            saveOrUpdatePlaylistMeta(updated)
+            updated
+        }
 
     suspend fun refreshAllEnabledPlaylists(): Pair<Int, Int> = withContext(Dispatchers.IO) {
         var ok = 0
@@ -385,7 +501,7 @@ class IptvRepository(
         anyUpdated
     }
 
-    fun deletePlaylist(playlistId: String) {
+    fun deletePlaylist(playlistId: String) = synchronized(playlistLock) {
         val updated = prefs.getPlaylists().filterNot { it.id == playlistId }
         prefs.savePlaylists(updated)
         memoryChannels.remove(playlistId)
@@ -396,7 +512,7 @@ class IptvRepository(
         }
     }
 
-    fun saveOrUpdatePlaylistMeta(source: PlaylistSource) {
+    fun saveOrUpdatePlaylistMeta(source: PlaylistSource) = synchronized(playlistLock) {
         val list = prefs.getPlaylists().toMutableList()
         val idx = list.indexOfFirst { it.id == source.id }
         if (idx >= 0) list[idx] = source else list.add(source)

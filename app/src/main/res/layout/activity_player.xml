@@ -157,6 +157,7 @@
         android:visibility="gone">
 
         <ProgressBar
+            android:id="@+id/pbPlaybackRecovery"
             android:layout_width="38dp"
             android:layout_height="38dp"
             android:indeterminateTint="@color/accent_cyan" />
@@ -166,9 +167,24 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:maxWidth="280dp"
             android:text="Подключение..."
             android:textColor="@color/text_primary"
             android:textSize="14sp" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnRetryPlayback"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_focus_button"
+            android:focusable="true"
+            android:paddingHorizontal="16dp"
+            android:text="Повторить"
+            android:textAllCaps="false"
+            android:textColor="@color/text_primary"
+            android:visibility="gone" />
     </LinearLayout>
 
     <!-- Gesture / Volume / Brightness / Seek Pill -->

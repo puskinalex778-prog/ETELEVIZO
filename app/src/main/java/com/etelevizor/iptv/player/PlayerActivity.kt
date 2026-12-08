@@ -155,6 +155,8 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     private var drawerChannelAdapter: ChannelAdapter? = null
     private var drawerFolderAdapter: GroupAdapter? = null
     private var allLibraryChannels: List<Channel> = emptyList()
+    private var backupLibrary: List<Channel> = emptyList()
+    private var recoveryMessage: String? = null
     private var drawerChannelsPool: List<Channel> = emptyList()
     private var drawerActiveFolder: String = "Текущий список"
     private var drawerFocusedChannel: Channel? = null
@@ -212,6 +214,8 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
         setupDrawers()
         lifecycleScope.launch {
             allLibraryChannels = app.repository.loadAllChannels().filter { it.contentType == ContentType.LIVE }
+            backupLibrary = app.repository.getAllEnabledChannelsAcrossAllPlaylists()
+                .filter { it.contentType == ContentType.LIVE }
         }
 
         // Initialize default sleep timer if configured
@@ -388,6 +392,11 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
         val step = prefs.seekStepSeconds
         binding.btnActionRewind.text = "⏪ -${step}с"
         binding.btnActionForward.text = "⏩ +${step}с"
+        binding.btnRetryPlayback.setOnClickListener {
+            recoveryMessage = null
+            binding.btnRetryPlayback.visibility = View.GONE
+            engine.retryCurrent()
+        }
         binding.btnActionRewind.setOnClickListener {
             performSmartSeek(-prefs.seekStepSeconds)
             scheduleHideOsd()
@@ -656,13 +665,17 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
         updateChannelOsdHeader(ch)
         setOsdVisible(true)
 
-        val resumeMs = if (ch.contentType != ContentType.LIVE) prefs.getResumePosition(ch.id) else 0L
+        val history = if (ch.contentType == ContentType.LIVE) null
+            else prefs.getWatchHistory().firstOrNull { it.channelId == ch.id }
+        val resumeMs = history?.takeIf { it.canResume }?.resumePositionMs ?: 0L
+        recoveryMessage = null
         engine.play(
             url = ch.streamUrl,
             userAgent = ch.userAgent,
             referer = ch.referer,
             preferredEngine = forceEngine,
-            resumeMs = resumeMs
+            resumeMs = resumeMs,
+            liveBackups = if (ch.contentType == ContentType.LIVE) ({ findBackupStreams(ch) }) else null
         )
 
         prefs.recordWatchHistory(
@@ -675,12 +688,32 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
                 playlistId = ch.playlistId,
                 contentType = ch.contentType,
                 timestamp = System.currentTimeMillis(),
-                resumePositionMs = resumeMs
+                resumePositionMs = resumeMs,
+                durationMs = history?.durationMs ?: 0L
             )
         )
     }
 
+    private fun findBackupStreams(channel: Channel): List<PlaybackStream> {
+        val hiddenChannels = prefs.getHiddenChannelIds()
+        val hiddenGroups = prefs.getHiddenGroups()
+        val enabledPlaylists = prefs.getPlaylists().filter { it.enabled }.map { it.id }.toSet()
+        return (channels.asSequence() + backupLibrary.asSequence()).filter { candidate ->
+            candidate.contentType == ContentType.LIVE && candidate.playlistId in enabledPlaylists &&
+                candidate.streamUrl.isNotBlank() && candidate.streamUrl != channel.streamUrl &&
+                candidate.id !in hiddenChannels && candidate.group !in hiddenGroups &&
+                !app.repository.isChannelLocked(candidate) &&
+                if (channel.tvgId.isNotBlank() && candidate.tvgId.isNotBlank()) {
+                    channel.tvgId.trim().equals(candidate.tvgId.trim(), ignoreCase = true)
+                } else {
+                    channel.name.trim().equals(candidate.name.trim(), ignoreCase = true)
+                }
+        }.distinctBy { it.streamUrl }.take(3)
+            .map { PlaybackStream(it.streamUrl, it.userAgent, it.referer) }.toList()
+    }
+
     private fun playArchiveStream(ch: Channel, archiveUrl: String, programTitle: String) {
+        recoveryMessage = null
         isArchiveMode = true
         archiveTitle = programTitle
         updateChannelOsdHeader(ch)
@@ -1887,21 +1920,28 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     // ==================== DUAL PLAYER CALLBACKS ====================
     override fun onBuffering(isBuffering: Boolean) {
         binding.bufferingBox.visibility = if (isBuffering) View.VISIBLE else View.GONE
+        binding.pbPlaybackRecovery.visibility = if (isBuffering) View.VISIBLE else View.GONE
+        binding.btnRetryPlayback.visibility =
+            if (isBuffering && recoveryMessage != null) View.VISIBLE else View.GONE
         if (isBuffering) {
-            binding.tvBufferingStatus.text = "Буферизация (${engine.activeEngine.key})..."
+            binding.tvBufferingStatus.text = recoveryMessage ?: "Буферизация (${engine.activeEngine.key})…"
         }
     }
 
     override fun onPlayingChanged(isPlaying: Boolean) {
         updatePlayPauseButton(isPlaying)
+        if (isPlaying && recoveryMessage != null) {
+            recoveryMessage = null
+            onBuffering(false)
+        }
     }
 
     override fun onPlaybackEnded() {
         if (isArchiveMode) {
             Toast.makeText(this, "Архивная передача завершена", Toast.LENGTH_SHORT).show()
             playChannelAt(currentIndex, null)
-        } else if (currentChannel().contentType == ContentType.LIVE && prefs.autoReconnect) {
-            engine.play(currentChannel().streamUrl, currentChannel().userAgent, currentChannel().referer)
+        } else if (currentChannel().contentType != ContentType.LIVE) {
+            saveVodProgressIfNeeded()
         }
     }
 
@@ -1910,16 +1950,13 @@ class PlayerActivity : BaseActivity(), DualPlayerListener {
     }
 
     override fun onError(message: String, willRetry: Boolean, switchedToLibVlc: Boolean) {
-        if (switchedToLibVlc) {
-            binding.bufferingBox.visibility = View.VISIBLE
-            binding.tvBufferingStatus.text = "Переключение на LibVLC..."
-            Toast.makeText(this, "Автопереключение потока на LibVLC", Toast.LENGTH_SHORT).show()
-        } else if (willRetry) {
-            binding.bufferingBox.visibility = View.VISIBLE
-            binding.tvBufferingStatus.text = message
-        } else {
-            binding.bufferingBox.visibility = View.GONE
-            Toast.makeText(this, "Не удалось открыть поток: $message", Toast.LENGTH_LONG).show()
+        recoveryMessage = if (switchedToLibVlc) "Переключение на LibVLC…" else message
+        binding.bufferingBox.visibility = View.VISIBLE
+        binding.pbPlaybackRecovery.visibility = if (willRetry) View.VISIBLE else View.GONE
+        binding.tvBufferingStatus.text = if (willRetry) recoveryMessage else "Не удалось открыть поток\n$message"
+        binding.btnRetryPlayback.visibility = View.VISIBLE
+        if (!willRetry && !isAnyDrawerOpen() && !isPopupOpen && DeviceModeHelper.isTvMode(this, prefs)) {
+            binding.btnRetryPlayback.requestFocus()
         }
     }
 

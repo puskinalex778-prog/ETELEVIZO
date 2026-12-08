@@ -43,6 +43,7 @@ enum class ContentType(val key: String) {
 enum class ViewStyle(val key: String, val label: String) {
     GRID("grid", "Плитки с телепрограммой"),
     LIST("list", "Подробный список с EPG"),
+    GUIDE("guide", "Сейчас в эфире"),
     COMPACT("compact", "Компактный список / сетка");
 
     companion object {
@@ -258,7 +259,8 @@ data class PlaylistSource(
     val channelCount: Int = 0,
     val vodCount: Int = 0,
     val seriesCount: Int = 0,
-    val accountExpiry: String = ""
+    val accountExpiry: String = "",
+    val includedGroups: Set<String>? = null
 )
 
 data class Channel(
@@ -350,7 +352,11 @@ data class WatchHistoryEntry(
     val timestamp: Long = System.currentTimeMillis(),
     val resumePositionMs: Long = 0L,
     val durationMs: Long = 0L
-)
+) {
+    val canResume: Boolean
+        get() = resumePositionMs > 3000L && (durationMs <= 0L ||
+            durationMs - resumePositionMs > minOf(30_000L, durationMs / 20))
+}
 
 data class TrackOption(
     val id: String,

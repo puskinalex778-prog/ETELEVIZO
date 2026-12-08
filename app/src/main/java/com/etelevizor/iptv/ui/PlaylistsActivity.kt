@@ -49,8 +49,9 @@ class PlaylistsActivity : BaseActivity() {
         if (uri != null) {
             setBusy(true)
             lifecycleScope.launch {
-                val res = app.repository.addLocalM3uPlaylist("M3U файл", uri)
+                val res = app.repository.addLocalM3uPlaylist("M3U файл", uri) { Dialogs.selectPlaylistGroups(this@PlaylistsActivity, it) }
                 setBusy(false)
+                res ?: return@launch
                 res.onSuccess { p ->
                     Toast.makeText(this@PlaylistsActivity, "Добавлено каналов: ${p.channelCount + p.vodCount}", Toast.LENGTH_SHORT).show()
                     reloadLists()
@@ -148,8 +149,9 @@ class PlaylistsActivity : BaseActivity() {
                     name = preset.title,
                     url = preset.url,
                     epgUrl = preset.recommendedEpgUrl
-                )
+                ) { Dialogs.selectPlaylistGroups(this@PlaylistsActivity, it) }
                 setBusy(false)
+                res ?: return@launch
                 res.onSuccess { p ->
                     Toast.makeText(
                         this@PlaylistsActivity,
@@ -168,8 +170,9 @@ class PlaylistsActivity : BaseActivity() {
         Dialogs.showAddM3uUrlDialog(this) { name, url, epg, ua ->
             setBusy(true)
             lifecycleScope.launch {
-                val res = app.repository.addM3uUrlPlaylist(name, url, epg, ua)
+                val res = app.repository.addM3uUrlPlaylist(name, url, epg, ua) { Dialogs.selectPlaylistGroups(this@PlaylistsActivity, it) }
                 setBusy(false)
+                res ?: return@launch
                 res.onSuccess { p ->
                     Toast.makeText(this@PlaylistsActivity, "Загружено: ${p.channelCount} ТВ, ${p.vodCount} VOD", Toast.LENGTH_SHORT).show()
                     reloadLists()
@@ -184,8 +187,9 @@ class PlaylistsActivity : BaseActivity() {
         Dialogs.showAddXtreamDialog(this) { name, server, user, pass ->
             setBusy(true)
             lifecycleScope.launch {
-                val res = app.repository.addXtreamPlaylist(name, server, user, pass)
+                val res = app.repository.addXtreamPlaylist(name, server, user, pass) { Dialogs.selectPlaylistGroups(this@PlaylistsActivity, it) }
                 setBusy(false)
+                res ?: return@launch
                 res.onSuccess { p ->
                     Toast.makeText(
                         this@PlaylistsActivity,

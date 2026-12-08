@@ -10,7 +10,20 @@ import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Toast
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.content.res.ColorStateList
+import android.text.TextUtils
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -28,8 +41,13 @@ import com.etelevizor.iptv.player.PlayerActivity
 import com.etelevizor.iptv.util.DeviceModeHelper
 import com.etelevizor.iptv.util.ThemeHelper
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
+@OptIn(UnstableApi::class)
 class MainActivity : BaseActivity() {
 
     private val app get() = ETelevizorApp.instance
@@ -44,6 +62,10 @@ class MainActivity : BaseActivity() {
     private var appliedFontScale: Float = 1.0f
     private var appliedFontStyle: FontStyle = FontStyle.CLEAR_BOLD
 
+    private var continueWatchingJob: Job? = null
+    private var previewJob: Job? = null
+    private var livePreview: ExoPlayer? = null
+    private var previewChannelId: String? = null
     private var allChannels: List<Channel> = emptyList()
     private var filteredChannels: List<Channel> = emptyList()
     private var currentSection: ContentSection = ContentSection.LIVE
@@ -84,7 +106,7 @@ class MainActivity : BaseActivity() {
         }
 
         isTvUi = DeviceModeHelper.isTvMode(this, prefs)
-        appliedHomeStyle = prefs.homeLayoutStyle
+        appliedHomeStyle = effectiveHomeStyle(isTvUi)
         appliedTheme = prefs.appTheme
         appliedFontScale = prefs.fontScale
         appliedFontStyle = prefs.fontStyle
@@ -142,7 +164,7 @@ class MainActivity : BaseActivity() {
         // If user switched TV / Phone mode, Font Size, or Font Style in Settings, recreate immediately!
         val shouldBeTv = DeviceModeHelper.isTvMode(this, prefs)
         if (shouldBeTv != isTvUi ||
-            prefs.homeLayoutStyle != appliedHomeStyle ||
+            effectiveHomeStyle(shouldBeTv) != appliedHomeStyle ||
             prefs.appTheme != appliedTheme ||
             prefs.fontScale != appliedFontScale ||
             prefs.fontStyle != appliedFontStyle
@@ -159,9 +181,15 @@ class MainActivity : BaseActivity() {
         if (tvBinding != null) clockHandler.post(clockTick)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) releaseLivePreview()
+    }
+
     override fun onPause() {
         super.onPause()
         clockHandler.removeCallbacks(clockTick)
+        releaseLivePreview()
     }
 
     // ==================== FOLDER TILES INTERFACE ====================
@@ -195,7 +223,7 @@ class MainActivity : BaseActivity() {
         b.btnTilesSearch.setOnClickListener { startActivity(Intent(this, SearchActivity::class.java)) }
         b.btnTilesEpg.setOnClickListener { startActivity(Intent(this, EpgActivity::class.java)) }
         b.btnTilesSort.setOnClickListener { showSortDialog() }
-        b.btnTilesViewToggle.setOnClickListener { cycleViewStyle() }
+        b.btnTilesViewToggle.setOnClickListener { showChannelMenu() }
         b.btnTilesRefresh.setOnClickListener { refreshPlaylistsNow() }
         b.btnTilesSettings.setOnClickListener { openProtectedActivity(SettingsActivity::class.java) }
 
@@ -286,12 +314,15 @@ class MainActivity : BaseActivity() {
             viewStyle = prefs.viewStyle,
             onClick = { ch, pos -> onChannelClicked(ch, pos) },
             onLongClick = { ch -> showChannelContextMenu(ch) },
-            onFocus = { ch -> updateTvPreviewPanel(ch) }
+            onFocus = { ch ->
+                updateTvPreviewPanel(ch)
+                scheduleLivePreview(ch)
+            }
         )
         applyChannelLayoutManager(b.rvChannelsTv)
         b.rvChannelsTv.adapter = channelAdapter
 
-        b.tvPreviewPanel.visibility = if (prefs.showTvPreviewPanel) View.VISIBLE else View.GONE
+        b.tvPreviewPanel.visibility = if (showPreviewPanel()) View.VISIBLE else View.GONE
 
         // Left Navigation Rail
         b.navLive.setOnClickListener { switchSection(ContentSection.LIVE) }
@@ -310,7 +341,7 @@ class MainActivity : BaseActivity() {
 
         // Top controls
         b.tvPlaylistHeader.setOnClickListener { showPlaylistSwitcherDialog() }
-        b.btnTvViewStyle.setOnClickListener { cycleViewStyle() }
+        b.btnTvViewStyle.setOnClickListener { showChannelMenu() }
         b.btnTvSort.setOnClickListener { showSortDialog() }
         b.btnTvRefresh.setOnClickListener { refreshPlaylistsNow() }
 
@@ -365,7 +396,7 @@ class MainActivity : BaseActivity() {
 
         b.phonePlaylistSelector.setOnClickListener { showPlaylistSwitcherDialog() }
         b.btnPhoneModeSwitch.setOnClickListener { openDeviceModeSwitcher() }
-        b.btnPhoneViewStyle.setOnClickListener { cycleViewStyle() }
+        b.btnPhoneViewStyle.setOnClickListener { showChannelMenu() }
         b.btnPhonePlaylists.setOnClickListener { openProtectedActivity(PlaylistsActivity::class.java) }
         b.btnPhoneSettings.setOnClickListener { openProtectedActivity(SettingsActivity::class.java) }
 
@@ -417,7 +448,7 @@ class MainActivity : BaseActivity() {
         tvBinding?.tvMainRoot?.setBackgroundColor(theme.bgColor)
         tvBinding?.tvGroupsColumn?.setBackgroundColor(theme.surfaceColor)
         tvBinding?.tvPreviewPanel?.setBackgroundColor(theme.surfaceColor)
-        tvBinding?.tvPreviewPanel?.visibility = if (prefs.showTvPreviewPanel) View.VISIBLE else View.GONE
+        tvBinding?.tvPreviewPanel?.visibility = if (showPreviewPanel()) View.VISIBLE else View.GONE
         phoneBinding?.phoneMainRoot?.setBackgroundColor(theme.bgColor)
         tilesBinding?.tilesMainRoot?.setBackgroundColor(theme.bgColor)
         tilesBinding?.tilesTopBar?.setBackgroundColor(theme.surfaceColor)
@@ -443,7 +474,7 @@ class MainActivity : BaseActivity() {
             ViewStyle.COMPACT -> {
                 if (isTvUi && tilesBinding != null) GridLayoutManager(this, 2) else LinearLayoutManager(this)
             }
-            ViewStyle.LIST -> LinearLayoutManager(this)
+            ViewStyle.LIST, ViewStyle.GUIDE -> LinearLayoutManager(this)
         }
     }
 
@@ -452,11 +483,14 @@ class MainActivity : BaseActivity() {
         lifecycleScope.launch {
             // 1. Load channels FIRST and render UI IMMEDIATELY (never block folders behind slow EPG SQLite!)
             allChannels = app.repository.loadAllChannels()
+            if (previewChannelId != null && allChannels.none { it.id == previewChannelId }) releaseLivePreview()
             updatePlaylistHeaderLabel()
             applyFiltersAndRender()
+            refreshContinueWatching()
 
             // Auto-recover if playlists exist in prefs but local disk cache is empty/missing
-            if (allChannels.isEmpty() && prefs.getPlaylists().any { it.enabled } && !hasAutoRecoveredEmptyCache) {
+            if (allChannels.isEmpty() && prefs.getPlaylists().any { it.enabled } &&
+                !hasAutoRecoveredEmptyCache && app.repository.loadAllChannels(includeUnavailable = true).isEmpty()) {
                 hasAutoRecoveredEmptyCache = true
                 setLoading(true)
                 app.repository.refreshAllEnabledPlaylists()
@@ -464,6 +498,7 @@ class MainActivity : BaseActivity() {
                 allChannels = app.repository.loadAllChannels(forceDiskReload = true)
                 updatePlaylistHeaderLabel()
                 applyFiltersAndRender()
+                refreshContinueWatching()
             }
 
             // 2. Preload live EPG snapshot asynchronously in background, then refresh EPG subtitles
@@ -486,6 +521,75 @@ class MainActivity : BaseActivity() {
                         startActivity(PlayerActivity.createChannelListIntent(this@MainActivity, liveList, idx))
                     }
                 }
+            }
+        }
+    }
+
+    private fun refreshContinueWatching() {
+        val row = tilesBinding?.continueWatching ?: phoneBinding?.continueWatching ?: tvBinding?.continueWatching
+            ?: return
+        continueWatchingJob?.cancel()
+        continueWatchingJob = lifecycleScope.launch {
+            val history = prefs.getWatchHistory().filter { it.contentType == ContentType.MOVIE && it.canResume }
+            val items = if (history.isEmpty()) emptyList() else {
+                val playlistIds = history.map { it.playlistId }.toSet()
+                val hiddenIds = prefs.getHiddenChannelIds()
+                val hiddenGroups = prefs.getHiddenGroups()
+                val movies = app.repository.getAllEnabledChannelsAcrossAllPlaylists(playlistIds)
+                    .asSequence().filter { channel ->
+                        channel.contentType == ContentType.MOVIE &&
+                            (prefs.showHiddenItems || (channel.id !in hiddenIds && channel.group !in hiddenGroups)) &&
+                            (!prefs.hideLockedChannels || !app.repository.isChannelLocked(channel))
+                    }.associateBy { it.id }
+                history.asSequence().mapNotNull { entry -> movies[entry.channelId]?.let { it to entry } }
+                    .take(8).toList()
+            }
+            row.continueCards.removeAllViews()
+            row.root.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+            if (items.isEmpty()) return@launch
+            val theme = prefs.appTheme
+            fun dp(value: Int) = (resources.displayMetrics.density * value).toInt()
+            for ((movie, historyEntry) in items) {
+                val position = DeviceModeHelper.formatDuration(historyEntry.resumePositionMs)
+                val total = historyEntry.durationMs.takeIf { it > 0L }?.let(DeviceModeHelper::formatDuration)
+                val card = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(dp(180), -2).apply { marginEnd = dp(6) }
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = ThemeHelper.createFocusTileDrawable(this@MainActivity, theme)
+                    isFocusable = true
+                    isClickable = true
+                    contentDescription = "Продолжить просмотр: ${movie.name}, $position"
+                    setOnClickListener {
+                        val open = {
+                            val engine = PlayerEngineType.EXOPLAYER.takeIf { prefs.playerEngine == PlayerEngineType.EXTERNAL }
+                            startActivity(PlayerActivity.createChannelListIntent(this@MainActivity, listOf(movie), 0, engine))
+                        }
+                        if (app.repository.isChannelLocked(movie)) {
+                            Dialogs.showPinVerifyDialog(this@MainActivity, prefs.parentalPin, "Фильм защищён", open)
+                        } else open()
+                    }
+                }
+                card.addView(TextView(this@MainActivity).apply {
+                    text = movie.name
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(getColor(R.color.text_primary))
+                })
+                card.addView(TextView(this@MainActivity).apply {
+                    text = if (total == null) "▶ Продолжить с $position" else "▶ $position / $total"
+                    setTextColor(getColor(R.color.text_secondary))
+                    textSize = 12f
+                })
+                if (historyEntry.durationMs > 0L) {
+                    card.addView(ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(4) }
+                        max = 100
+                        progress = (historyEntry.resumePositionMs * 100 / historyEntry.durationMs).toInt().coerceIn(0, 100)
+                        progressTintList = ColorStateList.valueOf(theme.accentColor)
+                    })
+                }
+                row.continueCards.addView(card)
             }
         }
     }
@@ -755,7 +859,7 @@ class MainActivity : BaseActivity() {
     // ==================== TV PREVIEW PANEL ====================
     private fun updateTvPreviewPanel(channel: Channel) {
         val b = tvBinding ?: return
-        if (!prefs.showTvPreviewPanel) return
+        if (!showPreviewPanel()) return
 
         b.tvPreviewChannelName.text = "${channel.number}. ${channel.name}"
         val archiveTag = if (channel.hasCatchup()) " • Архив ${channel.catchupDays} дн." else ""
@@ -817,7 +921,7 @@ class MainActivity : BaseActivity() {
             "Открыть во внешнем плеере",
             if (isLocked) "Снять родительский замок 🔓" else "Заблокировать канал 🔒",
             if (isHidden) "Показать канал" else "Скрыть канал"
-        )
+        ) + if (channel.contentType == ContentType.LIVE) arrayOf("Проверить доступность") else emptyArray()
 
         MaterialAlertDialogBuilder(this)
             .setTitle(channel.name)
@@ -849,6 +953,7 @@ class MainActivity : BaseActivity() {
                         Toast.makeText(this, if (hidden) "Канал скрыт" else "Канал восстановлен", Toast.LENGTH_SHORT).show()
                         applyFiltersAndRender()
                     }
+                    7 -> checkChannels(channel)
                 }
             }
             .show()
@@ -919,17 +1024,134 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    private fun cycleViewStyle() {
-        val next = when (prefs.viewStyle) {
-            ViewStyle.GRID -> ViewStyle.LIST
-            ViewStyle.LIST -> ViewStyle.COMPACT
-            ViewStyle.COMPACT -> ViewStyle.GRID
+    private fun effectiveHomeStyle(tv: Boolean): HomeLayoutStyle =
+        if (tv && prefs.viewStyle == ViewStyle.GUIDE) HomeLayoutStyle.COLUMNS else prefs.homeLayoutStyle
+
+    private fun showPreviewPanel(): Boolean = prefs.showTvPreviewPanel || prefs.viewStyle == ViewStyle.GUIDE
+
+    private fun showChannelMenu() {
+        val hide = if (prefs.hideUnavailableChannels) "Показать недоступные" else "Скрывать недоступные"
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Каналы")
+            .setItems(arrayOf("Вид каналов · ${prefs.viewStyle.label}", "Проверить доступность каналов", hide, "Настройки")) { _, which ->
+                when (which) {
+                    0 -> showViewStyleDialog()
+                    1 -> checkChannels()
+                    2 -> {
+                        prefs.hideUnavailableChannels = !prefs.hideUnavailableChannels
+                        reloadData()
+                    }
+                    3 -> openProtectedActivity(SettingsActivity::class.java)
+                }
+            }
+            .show()
+    }
+
+    private fun showViewStyleDialog() {
+        val styles = ViewStyle.entries
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Вид каналов")
+            .setSingleChoiceItems(styles.map { it.label }.toTypedArray(), styles.indexOf(prefs.viewStyle)) { dialog, index ->
+                dialog.dismiss()
+                prefs.viewStyle = styles[index]
+                if (effectiveHomeStyle(isTvUi) != appliedHomeStyle) {
+                    recreate()
+                } else {
+                    releaseLivePreview()
+                    tvBinding?.tvPreviewPanel?.visibility = if (showPreviewPanel()) View.VISIBLE else View.GONE
+                    tilesBinding?.rvTileChannels?.let { applyChannelLayoutManager(it) }
+                    tvBinding?.rvChannelsTv?.let { applyChannelLayoutManager(it) }
+                    phoneBinding?.rvChannelsPhone?.let { applyChannelLayoutManager(it) }
+                    applyFiltersAndRender()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun checkChannels(channel: Channel? = null) {
+        releaseLivePreview()
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Проверка каналов")
+            .setMessage("Подготовка…")
+            .setNegativeButton("Отмена", null)
+            .create()
+        val job = lifecycleScope.launch {
+            val candidates = if (channel != null) listOf(channel) else {
+                app.repository.loadAllChannels(includeUnavailable = true).filter { it.contentType == ContentType.LIVE }
+            }
+            val summary = app.repository.checkLiveChannels(candidates) { checked, total ->
+                withContext(Dispatchers.Main) { dialog.setMessage("Проверено $checked из $total") }
+            }
+            dialog.dismiss()
+            reloadData()
+            val result = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle("Результаты проверки")
+                .setMessage("Доступны: ${summary.available}\nНедоступны: ${summary.unavailable}\nНе определено: ${summary.unknown}")
+                .setPositiveButton("Готово", null)
+            if (summary.unavailable > 0 && !prefs.hideUnavailableChannels) {
+                result.setNeutralButton("Скрыть недоступные") { _, _ ->
+                    prefs.hideUnavailableChannels = true
+                    reloadData()
+                }
+            }
+            result.show()
         }
-        prefs.viewStyle = next
-        tilesBinding?.rvTileChannels?.let { applyChannelLayoutManager(it) }
-        tvBinding?.rvChannelsTv?.let { applyChannelLayoutManager(it) }
-        phoneBinding?.rvChannelsPhone?.let { applyChannelLayoutManager(it) }
-        Toast.makeText(this, "Отображение: ${next.label}", Toast.LENGTH_SHORT).show()
+        dialog.setOnCancelListener { job.cancel() }
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).setOnClickListener { dialog.cancel() }
+        }
+        dialog.show()
+    }
+
+    private fun scheduleLivePreview(channel: Channel) {
+        if (previewChannelId == channel.id) return
+        releaseLivePreview()
+        val view = tvBinding?.tvLivePreview ?: return
+        if (prefs.viewStyle != ViewStyle.GUIDE || channel.contentType != ContentType.LIVE ||
+            app.repository.isChannelLocked(channel) || !channel.streamUrl.startsWith("http", ignoreCase = true)
+        ) return
+        previewChannelId = channel.id
+        previewJob = lifecycleScope.launch {
+            delay(650L)
+            if (!hasWindowFocus()) {
+                previewChannelId = null
+                return@launch
+            }
+            val headers = if (channel.referer.isBlank()) emptyMap() else mapOf("Referer" to channel.referer)
+            val factory = OkHttpDataSource.Factory(app.httpClient)
+                .setUserAgent(channel.userAgent.ifBlank { prefs.defaultUserAgent })
+                .setDefaultRequestProperties(headers)
+            val player = ExoPlayer.Builder(this@MainActivity)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(factory)).build()
+            livePreview = player
+            player.volume = 0f
+            player.addListener(object : Player.Listener {
+                override fun onRenderedFirstFrame() {
+                    if (livePreview === player) view.visibility = View.VISIBLE
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    view.post { if (livePreview === player) releaseLivePreview() }
+                }
+            })
+            view.player = player
+            player.setMediaItem(MediaItem.fromUri(channel.streamUrl))
+            player.prepare()
+            player.play()
+        }
+    }
+
+    private fun releaseLivePreview() {
+        previewJob?.cancel()
+        previewJob = null
+        previewChannelId = null
+        tvBinding?.tvLivePreview?.let {
+            it.player = null
+            it.visibility = View.GONE
+        }
+        livePreview?.release()
+        livePreview = null
     }
 
     private fun showSortDialog() {
@@ -961,8 +1183,9 @@ class MainActivity : BaseActivity() {
                     0 -> Dialogs.showAddM3uUrlDialog(this) { name, url, epg, ua ->
                         setLoading(true)
                         lifecycleScope.launch {
-                            val res = app.repository.addM3uUrlPlaylist(name, url, epg, ua)
+                            val res = app.repository.addM3uUrlPlaylist(name, url, epg, ua) { Dialogs.selectPlaylistGroups(this@MainActivity, it) }
                             setLoading(false)
+                            res ?: return@launch
                             res.onSuccess {
                                 Toast.makeText(this@MainActivity, "Загружено каналов: ${it.channelCount + it.vodCount}", Toast.LENGTH_SHORT).show()
                                 reloadData()
@@ -975,8 +1198,9 @@ class MainActivity : BaseActivity() {
                     2 -> Dialogs.showAddXtreamDialog(this) { name, server, user, pass ->
                         setLoading(true)
                         lifecycleScope.launch {
-                            val res = app.repository.addXtreamPlaylist(name, server, user, pass)
+                            val res = app.repository.addXtreamPlaylist(name, server, user, pass) { Dialogs.selectPlaylistGroups(this@MainActivity, it) }
                             setLoading(false)
+                            res ?: return@launch
                             res.onSuccess {
                                 Toast.makeText(this@MainActivity, "Xtream подключен!", Toast.LENGTH_SHORT).show()
                                 reloadData()
@@ -992,8 +1216,9 @@ class MainActivity : BaseActivity() {
                                 name = preset.title,
                                 url = preset.url,
                                 epgUrl = preset.recommendedEpgUrl
-                            )
+                            ) { Dialogs.selectPlaylistGroups(this@MainActivity, it) }
                             setLoading(false)
+                            res ?: return@launch
                             res.onSuccess {
                                 Toast.makeText(this@MainActivity, "Загружено «${it.name}»: ${it.channelCount} каналов", Toast.LENGTH_LONG).show()
                                 reloadData()
@@ -1016,8 +1241,9 @@ class MainActivity : BaseActivity() {
                     name = preset.title,
                     url = preset.url,
                     epgUrl = preset.recommendedEpgUrl
-                )
+                ) { Dialogs.selectPlaylistGroups(this@MainActivity, it) }
                 setLoading(false)
+                res ?: return@launch
                 res.onSuccess {
                     Toast.makeText(this@MainActivity, "Подключено «${it.name}»: ${it.channelCount + it.vodCount} каналов", Toast.LENGTH_LONG).show()
                     reloadData()
@@ -1073,8 +1299,9 @@ class MainActivity : BaseActivity() {
     private fun importLocalPlaylist(uri: Uri) {
         setLoading(true)
         lifecycleScope.launch {
-            val res = app.repository.addLocalM3uPlaylist("Импорт M3U", uri)
+            val res = app.repository.addLocalM3uPlaylist("Импорт M3U", uri) { Dialogs.selectPlaylistGroups(this@MainActivity, it) }
             setLoading(false)
+            res ?: return@launch
             res.onSuccess { p ->
                 Toast.makeText(this@MainActivity, "Плейлист импортирован (${p.channelCount} ТВ)", Toast.LENGTH_SHORT).show()
                 reloadData()
@@ -1093,7 +1320,7 @@ class MainActivity : BaseActivity() {
     // ==================== REMOTE CONTROL SHORTCUTS ON HOME SCREEN ====================
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            openProtectedActivity(SettingsActivity::class.java)
+            if (event.repeatCount == 0) showChannelMenu()
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_GUIDE) {

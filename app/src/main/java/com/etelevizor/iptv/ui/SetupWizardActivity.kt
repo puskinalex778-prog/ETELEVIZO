@@ -24,8 +24,9 @@ class SetupWizardActivity : BaseActivity() {
         if (uri != null) {
             setBusy(true)
             lifecycleScope.launch {
-                val res = app.repository.addLocalM3uPlaylist("Мой M3U файл", uri)
+                val res = app.repository.addLocalM3uPlaylist("Мой M3U файл", uri) { Dialogs.selectPlaylistGroups(this@SetupWizardActivity, it) }
                 setBusy(false)
+                res ?: return@launch
                 res.onSuccess { p ->
                     Toast.makeText(
                         this@SetupWizardActivity,
@@ -85,8 +86,9 @@ class SetupWizardActivity : BaseActivity() {
             Dialogs.showAddM3uUrlDialog(this) { name, url, epgUrl, ua ->
                 setBusy(true)
                 lifecycleScope.launch {
-                    val res = app.repository.addM3uUrlPlaylist(name, url, epgUrl, ua)
+                    val res = app.repository.addM3uUrlPlaylist(name, url, epgUrl, ua) { Dialogs.selectPlaylistGroups(this@SetupWizardActivity, it) }
                     setBusy(false)
+                    res ?: return@launch
                     res.onSuccess { p ->
                         Toast.makeText(
                             this@SetupWizardActivity,
@@ -109,8 +111,9 @@ class SetupWizardActivity : BaseActivity() {
             Dialogs.showAddXtreamDialog(this) { name, server, user, pass ->
                 setBusy(true)
                 lifecycleScope.launch {
-                    val res = app.repository.addXtreamPlaylist(name, server, user, pass)
+                    val res = app.repository.addXtreamPlaylist(name, server, user, pass) { Dialogs.selectPlaylistGroups(this@SetupWizardActivity, it) }
                     setBusy(false)
+                    res ?: return@launch
                     res.onSuccess { p ->
                         Toast.makeText(
                             this@SetupWizardActivity,
@@ -141,8 +144,9 @@ class SetupWizardActivity : BaseActivity() {
                         name = preset.title,
                         url = preset.url,
                         epgUrl = preset.recommendedEpgUrl
-                    )
+                    ) { Dialogs.selectPlaylistGroups(this@SetupWizardActivity, it) }
                     setBusy(false)
+                    res ?: return@launch
                     res.onSuccess { p ->
                         Toast.makeText(
                             this@SetupWizardActivity,

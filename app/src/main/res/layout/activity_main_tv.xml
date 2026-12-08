@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/tvMainRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -368,6 +369,10 @@
             android:textColorHint="@color/text_muted"
             android:visibility="gone" />
 
+        <include
+            android:id="@+id/continueWatching"
+            layout="@layout/continue_watching" />
+
         <ProgressBar
             android:id="@+id/tvLoadingBar"
             style="?android:attr/progressBarStyleHorizontal"
@@ -455,6 +460,15 @@
         android:background="@color/bg_surface"
         android:orientation="vertical"
         android:padding="14dp">
+
+        <androidx.media3.ui.PlayerView
+            android:id="@+id/tvLivePreview"
+            android:layout_width="match_parent"
+            android:layout_height="128dp"
+            android:layout_marginBottom="8dp"
+            android:focusable="false"
+            android:visibility="gone"
+            app:use_controller="false" />
 
         <LinearLayout
             android:layout_width="match_parent"

@@ -146,6 +146,10 @@
         android:paddingVertical="6dp" />
 
     <!-- Main Content Area with SwipeRefresh -->
+    <include
+        android:id="@+id/continueWatching"
+        layout="@layout/continue_watching" />
+
     <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
         android:id="@+id/swipeRefreshPhone"
         android:layout_width="match_parent"

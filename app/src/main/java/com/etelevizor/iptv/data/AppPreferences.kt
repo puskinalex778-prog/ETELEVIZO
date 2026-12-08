@@ -46,6 +46,22 @@ class AppPreferences(context: Context) {
         get() = AccentColor.fromKey(prefs.getString("accent_color", AccentColor.CYAN.key))
         set(v) = prefs.edit().putString("accent_color", v.key).apply()
 
+    var hideUnavailableChannels: Boolean
+        get() = prefs.getBoolean("hide_unavailable_channels", false)
+        set(value) = prefs.edit().putBoolean("hide_unavailable_channels", value).apply()
+
+    fun getChannelCheckResults(): Map<String, Long> {
+        val saved = prefs.getString("unavailable_channel_checks", null) ?: return emptyMap()
+        return runCatching {
+            val json = JSONObject(saved)
+            json.keys().asSequence().associateWith { json.optLong(it) }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveChannelCheckResults(results: Map<String, Long>) {
+        prefs.edit().putString("unavailable_channel_checks", JSONObject(results).toString()).apply()
+    }
+
     var viewStyle: ViewStyle
         get() = ViewStyle.fromKey(prefs.getString("view_style", ViewStyle.GRID.key))
         set(v) = prefs.edit().putString("view_style", v.key).apply()
@@ -458,6 +474,9 @@ class AppPreferences(context: Context) {
                         enabled = o.optBoolean("enabled", true),
                         epgShiftHours = o.optDouble("epgShiftHours", 0.0).toFloat(),
                         autoUpdateHours = o.optInt("autoUpdateHours", 24),
+                        includedGroups = o.optJSONArray("includedGroups")?.let { groups ->
+                            (0 until groups.length()).map { groups.getString(it) }.toSet()
+                        },
                         lastUpdated = o.optLong("lastUpdated", 0L),
                         catchupType = o.optString("catchupType"),
                         catchupDays = o.optInt("catchupDays", 0),
@@ -492,6 +511,7 @@ class AppPreferences(context: Context) {
                 put("enabled", p.enabled)
                 put("epgShiftHours", p.epgShiftHours.toDouble())
                 put("autoUpdateHours", p.autoUpdateHours)
+                p.includedGroups?.let { put("includedGroups", JSONArray(it.toList())) }
                 put("lastUpdated", p.lastUpdated)
                 put("catchupType", p.catchupType)
                 put("catchupDays", p.catchupDays)

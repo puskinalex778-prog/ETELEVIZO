@@ -502,7 +502,7 @@ class SettingsActivity : BaseActivity() {
                             name = preset.title,
                             url = preset.url,
                             epgUrl = preset.recommendedEpgUrl
-                        )
+                        ) { Dialogs.selectPlaylistGroups(this@SettingsActivity, it) } ?: return@launch
                         res.onSuccess { p ->
                             Toast.makeText(this@SettingsActivity, "Добавлено: ${p.channelCount} каналов", Toast.LENGTH_LONG).show()
                             renderCategory(activeCategory)
